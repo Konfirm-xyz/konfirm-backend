@@ -1,6 +1,4 @@
--- Automatically initialize development and test databases for Konfirm
--- POSTGRES_DB (konfirm_dev) is initialized automatically by Postgres image.
--- This script creates the dedicated test database used by npm run test:fast.
-
-SELECT 'CREATE DATABASE konfirm_test'
-WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'konfirm_test')\gexec
+-- Runs once, on first container start, via docker-entrypoint-initdb.d.
+-- POSTGRES_DB already creates konfirm_dev; add the test database the suite
+-- expects so a fresh clone needs no manual createdb.
+CREATE DATABASE konfirm_test OWNER konfirm;

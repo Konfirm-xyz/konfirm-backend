@@ -1,23 +1,26 @@
+# Local Postgres for a fresh clone: `docker compose up -d` then point
+# DATABASE_URL at it (see README "Setup"). The init script creates both the
+# dev and test databases so `npm run migrate:up` and the test suite work
+# without any native Postgres install.
 services:
   postgres:
     image: postgres:15-alpine
     container_name: konfirm-postgres
     restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
-      POSTGRES_DB: ${POSTGRES_DB:-konfirm_dev}
+      POSTGRES_USER: konfirm
+      POSTGRES_PASSWORD: konfirm
+      POSTGRES_DB: konfirm_dev
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
-      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/01-init-db.sql:ro
+      - konfirm-pgdata:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-postgres} -d $${POSTGRES_DB:-konfirm_dev}"]
+      test: ["CMD-SHELL", "pg_isready -U konfirm -d konfirm_dev"]
       interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 10
 
 volumes:
-  pgdata:
-    name: konfirm_pgdata
+  konfirm-pgdata:

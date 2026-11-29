@@ -1,12 +1,14 @@
 import { Injectable } from '@nestjs/common';
 import { pool } from '../db/pool';
 
-export interface AdminActivityFilter {
-  admin_id?: string;
+export interface AdminActionFilters {
+  adminId?: string;
   action?: string;
-  target_type?: string;
-  target_id?: string;
+  targetType?: string;
+  targetId?: string;
+  /** Inclusive lower bound on created_at. */
   from?: string;
+  /** Inclusive upper bound on created_at. */
   to?: string;
   limit?: number;
   offset?: number;
@@ -26,55 +28,44 @@ export class AdminActionsService {
     );
   }
 
-  async recent(filterOrLimit: AdminActivityFilter | number = 20) {
-    const opts: AdminActivityFilter = typeof filterOrLimit === 'number' ? { limit: filterOrLimit } : (filterOrLimit ?? {});
+  async recent(filters: AdminActionFilters = {}) {
+    const { adminId, action, targetType, targetId, from, to, limit = 50, offset = 0 } = filters;
+    const params: unknown[] = [];
     const conditions: string[] = [];
-    const values: (string | number)[] = [];
-
-    if (opts.admin_id) {
-      values.push(opts.admin_id);
-      conditions.push(`aa.admin_id = $${values.length}`);
+    if (adminId) {
+      params.push(adminId);
+      conditions.push(`aa.admin_id = $${params.length}`);
     }
-    if (opts.action) {
-      values.push(opts.action);
-      conditions.push(`aa.action = $${values.length}`);
+    if (action) {
+      params.push(action);
+      conditions.push(`aa.action = $${params.length}`);
     }
-    if (opts.target_type) {
-      values.push(opts.target_type);
-      conditions.push(`aa.target_type = $${values.length}`);
+    if (targetType) {
+      params.push(targetType);
+      conditions.push(`aa.target_type = $${params.length}`);
     }
-    if (opts.target_id) {
-      values.push(opts.target_id);
-      conditions.push(`aa.target_id = $${values.length}`);
+    if (targetId) {
+      params.push(targetId);
+      conditions.push(`aa.target_id = $${params.length}`);
     }
-    if (opts.from) {
-      values.push(opts.from);
-      conditions.push(`aa.created_at >= $${values.length}`);
+    if (from) {
+      params.push(from);
+      conditions.push(`aa.created_at >= $${params.length}`);
     }
-    if (opts.to) {
-      values.push(opts.to);
-      conditions.push(`aa.created_at <= $${values.length}`);
+    if (to) {
+      params.push(to);
+      conditions.push(`aa.created_at <= $${params.length}`);
     }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    const limit = Math.max(1, Math.min(100, opts.limit ?? 20));
-    values.push(limit);
-    const limitParam = `$${values.length}`;
-
-    let offsetClause = '';
-    if (opts.offset && opts.offset > 0) {
-      values.push(opts.offset);
-      offsetClause = ` OFFSET $${values.length}`;
-    }
-
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+    params.push(limit, offset);
     const { rows } = await pool.query(
       `SELECT aa.id, aa.admin_id, aa.action, aa.target_type, aa.target_id, aa.detail, aa.created_at, a.name AS admin_name
        FROM admin_actions aa
        JOIN admins a ON a.id = aa.admin_id
-       ${whereClause}
+       ${where}
        ORDER BY aa.created_at DESC
-       LIMIT ${limitParam}${offsetClause}`,
-      values,
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params,
     );
     return rows;
   }

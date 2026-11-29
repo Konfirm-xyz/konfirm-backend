@@ -38,13 +38,27 @@ async function ensureTrackingTableOn(db: Pool): Promise<void> {
   await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
 }
 
-/** @deprecated Use ensureTrackingTableOn(db) */
-async function ensureTrackingTable(): Promise<void> {
-  await ensureTrackingTableOn(pool);
+// Every .up.sql must have a matching .down.sql, otherwise `down` can only
+// fail halfway through a revert. Checked before applying anything so a
+// missing pair is caught at startup rather than at rollback time.
+export function findMissingDownMigrations(dir: string = MIGRATIONS_DIR): string[] {
+  return readdirSync(dir)
+    .filter((f) => f.endsWith('.up.sql'))
+    .filter((f) => !existsSync(join(dir, f.replace(/\.up\.sql$/, '.down.sql'))))
+    .sort();
 }
 
-function pendingUpFilesFrom(migrationsDir: string, applied: Set<string>): string[] {
-  return readdirSync(migrationsDir)
+function assertDownMigrationsExist(): void {
+  const missing = findMissingDownMigrations();
+  if (missing.length > 0) {
+    throw new Error(
+      `missing down-migration(s) for: ${missing.join(', ')} — every .up.sql needs a matching .down.sql`,
+    );
+  }
+}
+
+function pendingUpFiles(applied: Set<string>): string[] {
+  return readdirSync(MIGRATIONS_DIR)
     .filter((f) => f.endsWith('.up.sql'))
     .filter((f) => !existsSync(join(dir, f.replace(/\.up\.sql$/, '.down.sql'))))
     .sort();
@@ -114,9 +128,10 @@ export async function applyMigrationSql(db: Pool, sql: string, trackingQuery: st
   }
 }
 
-export async function up(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
-  await ensureTrackingTableOn(db);
-  const { rows } = await db.query('SELECT name FROM schema_migrations');
+async function up(): Promise<void> {
+  assertDownMigrationsExist();
+  await ensureTrackingTable();
+  const { rows } = await pool.query('SELECT name FROM schema_migrations');
   const applied = new Set(rows.map((r) => r.name as string));
   const pending = pendingUpFilesFrom(migrationsDir, applied);
 
@@ -134,9 +149,10 @@ export async function up(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR
   console.log(`applied ${pending.length} migration(s).`);
 }
 
-export async function down(steps: number, db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
-  await ensureTrackingTableOn(db);
-  const { rows } = await db.query('SELECT name FROM schema_migrations ORDER BY applied_at DESC LIMIT $1', [steps]);
+async function down(steps: number): Promise<void> {
+  assertDownMigrationsExist();
+  await ensureTrackingTable();
+  const { rows } = await pool.query('SELECT name FROM schema_migrations ORDER BY applied_at DESC LIMIT $1', [steps]);
 
   if (rows.length === 0) {
     console.log('nothing to revert.');
