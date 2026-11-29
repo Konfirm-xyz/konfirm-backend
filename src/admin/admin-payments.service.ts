@@ -1,8 +1,13 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
+import { MAILER, Mailer, paymentConfirmedMail, paymentHeldMail } from '../mail/mailer';
 
 @Injectable()
 export class AdminPaymentsService {
+  private readonly logger = new Logger(AdminPaymentsService.name);
+
+  constructor(@Inject(MAILER) private readonly mailer: Mailer) {}
+
   async list(status?: string, limit = 50, offset = 0) {
     const params: unknown[] = [];
     let where = '';
