@@ -190,6 +190,7 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
         [merchantEmail],
       );
       const linkId = result.rows[0]?.id;
+      expect(linkId).toBeDefined();
 
       if (linkId) {
         // Real payments table schema (db/migrations/003_payments.up.sql) has
@@ -223,11 +224,7 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
     });
 
     it('rejects an invalid status value for setPaymentStatus', async () => {
-      if (!paymentId) {
-        // Skip if payment creation failed
-        expect(true).toBe(true);
-        return;
-      }
+      expect(paymentId).toBeDefined(); // Setup must succeed; fix beforeEach if this fails
 
       const res = await request(app.getHttpServer())
         .patch(`/admin/payments/${paymentId}/status`)
@@ -239,10 +236,7 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
     });
 
     it('accepts valid status values: paid, held, disputed', async () => {
-      if (!paymentId) {
-        expect(true).toBe(true);
-        return;
-      }
+      expect(paymentId).toBeDefined(); // Setup must succeed; fix beforeEach if this fails
 
       const statuses = ['paid', 'held', 'disputed'];
       for (const status of statuses) {
@@ -366,10 +360,7 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
 
   describe('payment status response includes payer-facing status', () => {
     it('includes status information in payment responses', async () => {
-      if (!paymentId) {
-        expect(true).toBe(true);
-        return;
-      }
+      expect(paymentId).toBeDefined(); // Setup must succeed; fix beforeEach if this fails
 
       const res = await request(app.getHttpServer())
         .patch(`/admin/payments/${paymentId}/status`)

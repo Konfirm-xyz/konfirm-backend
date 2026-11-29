@@ -9,6 +9,18 @@ import { isAllowedOnChain } from '../common/onchain-compliance';
 import { getFacilitatorSigner, withFacilitatorSubmissionLock } from '../common/facilitator-signer';
 import { NETWORK_CAIP2 } from '../common/stellar-network';
 
+// Optional X402_INCLUSION_FEE_STROOPS override for ExactStellarScheme's
+// inclusion fee bid (package default 100 — often too low on mainnet).
+function x402InclusionFeeOption(): { inclusionFeeStroops?: number } {
+  const raw = process.env.X402_INCLUSION_FEE_STROOPS;
+  if (!raw) return {};
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`X402_INCLUSION_FEE_STROOPS must be a positive integer, got "${raw}"`);
+  }
+  return { inclusionFeeStroops: value };
+}
+
 @Injectable()
 export class X402Service implements OnModuleInit {
   private readonly logger = new Logger(X402Service.name);
@@ -23,6 +35,7 @@ export class X402Service implements OnModuleInit {
     const signer = await getFacilitatorSigner();
     this.scheme = new ExactStellarScheme([signer], {
       rpcConfig: { url: RPC_URL },
+      ...x402InclusionFeeOption(),
     });
     this.logger.log(`x402 facilitator ready, signing address ${signer.address}`);
   }
@@ -77,7 +90,11 @@ export class X402Service implements OnModuleInit {
       await pool.query(
         `INSERT INTO x402_settlements (payer_address, pay_to, asset_contract, amount, resource_url, status, tx_hash, idempotency_key)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-         ON CONFLICT (idempotency_key) DO NOTHING`,
+         ON CONFLICT (idempotency_key) DO UPDATE
+           SET status = EXCLUDED.status,
+               tx_hash = EXCLUDED.tx_hash,
+               updated_at = NOW()
+           WHERE x402_settlements.status != 'settled'`,
         [
           params.payer,
           params.requirements.payTo,

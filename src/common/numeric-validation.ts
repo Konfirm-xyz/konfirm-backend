@@ -20,6 +20,28 @@ export function nonNegativeIntegerStringSchema(maxValue: bigint, field: string) 
     }, `${field} exceeds its supported range`);
 }
 
+// Pagination query params (limit/offset) arrive as optional strings from
+// @Query() and used to go straight into `Number(x)` — a non-numeric value
+// (?limit=abc) becomes NaN, which Postgres then rejects as a raw 500
+// instead of a 400, or worse, a validation error the caller never sees
+// cleanly. These are read-only list endpoints, so garbage input is just
+// treated as "not provided" (the endpoint's own default applies) rather
+// than rejecting the whole request outright.
+export function parsePaginationInt(value?: string): number | undefined {
+  if (value === undefined || !/^\d+$/.test(value)) return undefined;
+  return Number(value);
+}
+
+// Route params and query strings that end up in a UUID column used to be
+// passed to Postgres as-is: a malformed value (e.g. /links/abc/public) makes
+// the uuid cast throw, which surfaces as a 500 and a Sentry capture instead
+// of a clean 404/400. Callers use this to reject the value before querying.
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_RE.test(value);
+}
+
 export function nonNegativeDecimalStringSchema(label: string, scale: number, maxScaledValue: bigint) {
   return z
     .string()

@@ -1,8 +1,10 @@
-import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiCookieAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
-import { AdminGuard, AuthedAdminRequest } from '../admin-auth/admin-auth.guard';
+import { parsePaginationInt } from '../common/numeric-validation';
+import { listQuerySchema } from './admin.schemas';
+import { AdminGuard, AdminRoles, AuthedAdminRequest } from '../admin-auth/admin-auth.guard';
 import { AdminMerchantsService } from './admin-merchants.service';
 import { AdminActionsService } from './admin-actions.service';
 import { AdminStatsService } from './admin-stats.service';
@@ -48,7 +50,7 @@ const setMerchantFeeBpsSchema = z.object({
 });
 
 const setPaymentStatusSchema = z.object({
-  status: z.enum(['paid', 'held', 'disputed']),
+  status: z.enum(['paid', 'held', 'disputed', 'voided']),
   reason: z.string().max(500).optional(),
 });
 
@@ -64,6 +66,10 @@ const rewindCursorSchema = z.object({
 const setBazaarListingStatusSchema = z.object({
   status: z.enum(['approved', 'rejected']),
   reason: z.string().max(500).optional(),
+});
+
+const setFacilitatorCapSchema = z.object({
+  capUsdc: z.number().finite().nonnegative(),
 });
 
 // Admin-assisted profile override (issue #38). All fields optional so the
@@ -87,6 +93,10 @@ const addPaymentNoteSchema = z.object({
   // 5 000 characters is generous for an investigation note; enforced at the
   // API boundary so the DB never has to truncate mid-sentence.
   body: z.string().min(1).max(5000),
+});
+
+const setFacilitatorCapSchema = z.object({
+  capUsdc: z.number().nonnegative('capUsdc must be non-negative'),
 });
 
 // One controller for the whole admin resource surface rather than one per
@@ -142,7 +152,8 @@ export class AdminController {
   // --- Merchants ---
 
   @Get('merchants')
-  @ApiOperation({ summary: 'List all merchants', description: 'All merchants, newest first. Supports pagination.' })
+  @ApiOperation({ summary: 'List all merchants', description: 'All merchants, newest first. Filter by status, paginate with limit/offset.' })
+  @ApiQuery({ name: 'status', required: false, type: 'string', description: 'Filter by status: pending | active | suspended' })
   @ApiQuery({ name: 'limit', required: false, type: 'number', description: 'Max results (default 50)' })
   @ApiQuery({ name: 'offset', required: false, type: 'number', description: 'Pagination offset' })
   @ApiResponse({ status: 200, description: 'Array of merchant records.' })
@@ -346,7 +357,7 @@ export class AdminController {
   @Patch('payments/:id/status')
   @ApiOperation({
     summary: 'Set payment status',
-    description: 'Manually override a payment status (paid/held/disputed). Logged to admin_actions.',
+    description: 'Manually override a payment status (paid/held/disputed/voided). Logged to admin_actions.',
   })
   @ApiParam({ name: 'id', description: 'Payment UUID', type: 'string' })
   @ApiBody(zodBody(setPaymentStatusSchema, 'Set payment status'))
@@ -416,6 +427,7 @@ export class AdminController {
   // --- Compliance ---
 
   @Get('compliance/blocked-addresses')
+  @AdminRoles('superadmin')
   @ApiOperation({ summary: 'List blocked Stellar addresses', description: 'The admin-managed compliance blocklist.' })
   @ApiResponse({ status: 200, description: 'Array of blocked address records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
@@ -424,6 +436,7 @@ export class AdminController {
   }
 
   @Post('compliance/blocked-addresses')
+  @AdminRoles('superadmin')
   @ApiOperation({
     summary: 'Block a Stellar address',
     description: 'Adds a Stellar address to the blocklist. Logged to admin_actions.',
@@ -443,6 +456,7 @@ export class AdminController {
   }
 
   @Delete('compliance/blocked-addresses/:id')
+  @AdminRoles('superadmin')
   @ApiOperation({
     summary: 'Unblock a Stellar address',
     description: 'Removes a Stellar address from the blocklist. Logged to admin_actions.',
@@ -505,10 +519,12 @@ export class AdminController {
       'Merchant cash-outs Konfirm has observed being started, with the anchor\'s last known status. ' +
       'Admin-visibility only — Konfirm has no authority over the anchor\'s own transaction state.',
   })
+  @ApiQuery({ name: 'limit', required: false, type: 'number' })
+  @ApiQuery({ name: 'offset', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of withdrawal attempt records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listWithdrawalAttempts() {
-    return this.withdrawalAttempts.list();
+  listWithdrawalAttempts(@Query(new ZodValidationPipe(listQuerySchema)) query: z.infer<typeof listQuerySchema>) {
+    return this.withdrawalAttempts.list(query.limit, query.offset);
   }
 
   // --- x402 settlements ---
@@ -530,7 +546,8 @@ export class AdminController {
   // --- Pay links ---
 
   @Get('links')
-  @ApiOperation({ summary: 'List all payment links', description: 'Payment links across every merchant, newest first.' })
+  @ApiOperation({ summary: 'List all payment links', description: 'Payment links across every merchant, newest first. Filter by active.' })
+  @ApiQuery({ name: 'active', required: false, type: 'boolean', description: 'Filter by active flag: true | false' })
   @ApiQuery({ name: 'limit', required: false, type: 'number' })
   @ApiQuery({ name: 'offset', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of link records.' })
@@ -552,6 +569,25 @@ export class AdminController {
     return this.blockchain.status();
   }
 
+  // backend#191: allowlist every token the backend's own config expects
+  // (USDC, EURC, XLM) on the deployed channel contract, so real
+  // open_channel calls stop failing with TokenNotAllowed after a fresh
+  // deploy + initialize. Idempotent — re-running it is harmless.
+  @Post('blockchain/channel/allowlist-tokens')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Allowlist channel tokens',
+    description:
+      'Calls set_token_allowed(true) on the deployed channel contract for every token in the backend config ' +
+      '(USDC, EURC, XLM). Requires STELLAR_DEPLOYER_SECRET_KEY (the contract admin). Run once after a fresh ' +
+      'deploy + initialize; safe to re-run.',
+  })
+  @ApiResponse({ status: 200, description: 'Per-token result with transaction hash or error reason.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
+  allowlistChannelTokens() {
+    return this.blockchain.allowlistChannelTokens();
+  }
+
   // --- Notifications ---
 
   @Get('notifications')
@@ -570,6 +606,7 @@ export class AdminController {
   // --- Treasury ---
 
   @Get('treasury/status')
+  @AdminRoles('superadmin')
   @ApiOperation({ summary: 'Get treasury contract state', description: 'Treasury contract state and balances.' })
   @ApiResponse({ status: 200, description: 'Treasury status object.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
@@ -592,8 +629,8 @@ export class AdminController {
   @ApiQuery({ name: 'days', required: false, type: 'number', description: 'Number of days (default 30)' })
   @ApiResponse({ status: 200, description: 'Array of { date, amount } objects.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  getFeeRevenueDaily(@Query('days') days?: string) {
-    return this.feeRevenue.daily(days ? Number(days) : undefined);
+  getFeeRevenueDaily(@Query(new ZodValidationPipe(daysQuerySchema)) query: DaysQuery) {
+    return this.feeRevenue.daily(query.days);
   }
 
   // --- Users ---
@@ -701,6 +738,7 @@ export class AdminController {
   // (a compromised but still-legitimate signing process, not a leaked key).
 
   @Get('facilitator/status')
+  @AdminRoles('superadmin')
   @ApiOperation({
     summary: 'Facilitator spend-guard status',
     description: 'Returns today\'s facilitator spend against the cap, and whether signing is currently halted.',
@@ -712,6 +750,7 @@ export class AdminController {
   }
 
   @Post('facilitator/resume')
+  @AdminRoles('superadmin')
   @ApiOperation({
     summary: 'Resume facilitator signing after a halt',
     description:
@@ -725,15 +764,42 @@ export class AdminController {
     return { ok: true };
   }
 
+  @Patch('facilitator/cap')
+  @ApiOperation({
+    summary: 'Update daily facilitator spend cap',
+    description: 'Persists a DB-backed override of the daily spend cap in facilitator_state.',
+  })
+  @ApiBody(zodBody(setFacilitatorCapSchema, 'Update facilitator cap request'))
+  @ApiResponse({ status: 200, description: 'Returns { ok: true, capUsdc: number }.' })
+  @ApiResponse({ status: 400, description: 'Invalid cap amount.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
+  async setFacilitatorCap(
+    @Body(new ZodValidationPipe(setFacilitatorCapSchema)) body: z.infer<typeof setFacilitatorCapSchema>,
+    @Req() req: AuthedAdminRequest,
+  ) {
+    await this.facilitatorSpendGuard.setDailyCap(body.capUsdc);
+    await this.actions.log(req.admin.id, 'facilitator.set_cap', 'facilitator', 'spend-guard', {
+      capUsdc: body.capUsdc,
+    });
+    return { ok: true, capUsdc: body.capUsdc };
+  }
+
   // Surfaced back to the admin UI as a recent-activity feed rather than
   // just written and forgotten — an audit log nobody reads back isn't
   // accountability, it's a checkbox.
   @Get('activity')
   @ApiOperation({
     summary: 'Recent admin actions',
-    description: 'Audit trail of admin mutations: who, what, on what, when, plus free-text reason. Newest first.',
+    description: 'Audit trail of admin mutations: who, what, on what, when, plus free-text reason. Supports filtering by admin, action, target, date range, and pagination. Newest first.',
   })
   @ApiQuery({ name: 'limit', required: false, type: 'number', description: 'Max records to return (default 50)' })
+  @ApiQuery({ name: 'offset', required: false, type: 'number', description: 'Pagination offset' })
+  @ApiQuery({ name: 'admin_id', required: false, type: 'string', description: 'Filter by the admin who performed the action' })
+  @ApiQuery({ name: 'action', required: false, type: 'string', description: 'Filter by action type, e.g. merchant.suspend' })
+  @ApiQuery({ name: 'target_type', required: false, type: 'string', description: 'Filter by target type, e.g. merchant' })
+  @ApiQuery({ name: 'target_id', required: false, type: 'string', description: 'Filter by target id' })
+  @ApiQuery({ name: 'from', required: false, type: 'string', description: 'Only actions at or after this ISO 8601 timestamp' })
+  @ApiQuery({ name: 'to', required: false, type: 'string', description: 'Only actions at or before this ISO 8601 timestamp' })
   @ApiResponse({ status: 200, description: 'Array of admin action records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   recentActivity(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
