@@ -29,12 +29,11 @@ export class AdminPaymentsService {
     return rows;
   }
 
-  async setStatus(id: string, status: 'paid' | 'held' | 'disputed' | 'voided') {
+  async setStatus(id: string, status: 'paid' | 'held' | 'disputed') {
     // The status update and the referral claw-back commit together, so a
     // failure in the claw-back can never leave the payment moved without
     // the reward revoked (mirrors AdminAuthService.changePassword).
     const client = await pool.connect();
-    let result: { payment: Record<string, any>; previous: string }; // eslint-disable-line @typescript-eslint/no-explicit-any
     try {
       await client.query('BEGIN');
       // Same pre-update-snapshot pattern as AdminMerchantsService.setTier.
@@ -74,53 +73,12 @@ export class AdminPaymentsService {
       }
 
       await client.query('COMMIT');
-      result = { payment, previous: previous as string };
+      return { payment, previous: previous as string };
     } catch (err) {
       await client.query('ROLLBACK');
       throw err;
     } finally {
       client.release();
-    }
-
-    // Merchant notification for the two statuses a merchant must hear about.
-    // Best-effort, after COMMIT: a mail failure is logged and swallowed so it
-    // can never roll back the committed status.
-    if (status === 'paid' || status === 'held') {
-      await this.notifyMerchant(id, status);
-    }
-
-    return result;
-  }
-
-  private async notifyMerchant(paymentId: string, status: 'paid' | 'held'): Promise<void> {
-    try {
-      const { rows } = await pool.query<{
-        email: string | null;
-        amount_usdc: string;
-        asset_code: string;
-        flag_reason: string | null;
-      }>(
-        `SELECT m.email, p.amount_usdc, p.asset_code, p.flag_reason
-         FROM payments p
-         JOIN merchants m ON m.id = p.merchant_id
-         WHERE p.id = $1`,
-        [paymentId],
-      );
-      const row = rows[0];
-      if (!row?.email) return;
-      const notification = {
-        merchantEmail: row.email,
-        amount: row.amount_usdc,
-        currency: row.asset_code,
-        reference: paymentId,
-      };
-      await this.mailer.send(
-        status === 'paid'
-          ? paymentConfirmedMail(notification)
-          : paymentHeldMail({ ...notification, reason: row.flag_reason ?? undefined }),
-      );
-    } catch (err) {
-      this.logger.error(`failed to send payment-${status} email for payment ${paymentId}: ${err}`);
     }
   }
 }
