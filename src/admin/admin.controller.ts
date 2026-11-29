@@ -96,6 +96,10 @@ const addPaymentNoteSchema = z.object({
   body: z.string().min(1).max(5000),
 });
 
+const setFacilitatorCapSchema = z.object({
+  capUsdc: z.number().nonnegative('capUsdc must be non-negative'),
+});
+
 // One controller for the whole admin resource surface rather than one per
 // domain. This has grown past the "5 resources" this comment used to say —
 // it's 18 services and ~30 routes now — but the reason still holds: every
@@ -767,13 +771,12 @@ export class AdminController {
 
   @Patch('facilitator/cap')
   @ApiOperation({
-    summary: 'Set the facilitator daily spend cap',
-    description:
-      'Persists a DB-backed daily cap override (USDC) so the cap can be tuned without an env-var change and redeploy. Logged to admin_actions.',
+    summary: 'Update daily facilitator spend cap',
+    description: 'Persists a DB-backed override of the daily spend cap in facilitator_state.',
   })
-  @ApiBody(zodBody(setFacilitatorCapSchema, 'Set facilitator daily cap'))
-  @ApiResponse({ status: 200, description: 'Returns { ok: true, capUsdc }.' })
-  @ApiResponse({ status: 400, description: 'capUsdc missing, non-numeric or negative.' })
+  @ApiBody(zodBody(setFacilitatorCapSchema, 'Update facilitator cap request'))
+  @ApiResponse({ status: 200, description: 'Returns { ok: true, capUsdc: number }.' })
+  @ApiResponse({ status: 400, description: 'Invalid cap amount.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async setFacilitatorCap(
     @Body(new ZodValidationPipe(setFacilitatorCapSchema)) body: z.infer<typeof setFacilitatorCapSchema>,
