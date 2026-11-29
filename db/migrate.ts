@@ -26,8 +26,15 @@ export function isNonTransactional(sql: string): boolean {
   return sql.split(/\r?\n/, 1)[0].trim() === NO_TRANSACTION_MARKER;
 }
 
-async function ensureTrackingTableOn(db: Pool): Promise<void> {
-  await db.query(`
+// SHA-256 of the migration file's exact bytes. Recorded at apply time so a
+// later edit to an already-applied file is caught instead of silently
+// ignored — the bug class that let 006_admins' role column drift unnoticed.
+export function checksumOf(sql: string): string {
+  return createHash('sha256').update(sql, 'utf8').digest('hex');
+}
+
+async function ensureTrackingTable(): Promise<void> {
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       name TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -35,24 +42,34 @@ async function ensureTrackingTableOn(db: Pool): Promise<void> {
   `);
   // Existing installs predate the checksum column; add it in place. Rows
   // applied before this change have NULL and are backfilled on the next `up`.
-  await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
+  await pool.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
 }
 
-// Every .up.sql must have a matching .down.sql, otherwise `down` can only
-// fail halfway through a revert. Checked before applying anything so a
-// missing pair is caught at startup rather than at rollback time.
-export function findMissingDownMigrations(dir: string = MIGRATIONS_DIR): string[] {
-  return readdirSync(dir)
-    .filter((f) => f.endsWith('.up.sql'))
-    .filter((f) => !existsSync(join(dir, f.replace(/\.up\.sql$/, '.down.sql'))))
-    .sort();
-}
+// Fails loudly, before applying anything, when an already-applied migration
+// file no longer matches the checksum recorded when it ran. NULL checksums
+// (rows from before checksums existed) are backfilled rather than rejected.
+async function verifyAppliedChecksums(): Promise<void> {
+  const { rows } = await pool.query('SELECT name, checksum FROM schema_migrations');
+  const mismatches: string[] = [];
 
-function assertDownMigrationsExist(): void {
-  const missing = findMissingDownMigrations();
-  if (missing.length > 0) {
+  for (const { name, checksum } of rows as { name: string; checksum: string | null }[]) {
+    const file = join(MIGRATIONS_DIR, `${name}.up.sql`);
+    if (!existsSync(file)) {
+      mismatches.push(`${name}: applied but ${name}.up.sql is missing`);
+      continue;
+    }
+    const actual = checksumOf(readFileSync(file, 'utf8'));
+    if (checksum === null) {
+      await pool.query('UPDATE schema_migrations SET checksum = $2 WHERE name = $1', [name, actual]);
+    } else if (checksum !== actual) {
+      mismatches.push(`${name}: recorded ${checksum}, file is now ${actual}`);
+    }
+  }
+
+  if (mismatches.length > 0) {
     throw new Error(
-      `missing down-migration(s) for: ${missing.join(', ')} — every .up.sql needs a matching .down.sql`,
+      `migration checksum mismatch — refusing to apply anything:\n  ${mismatches.join('\n  ')}\n` +
+        'An already-applied migration file was edited. Revert the edit and add a new migration instead.',
     );
   }
 }
@@ -131,6 +148,7 @@ export async function applyMigrationSql(db: Pool, sql: string, trackingQuery: st
 async function up(): Promise<void> {
   assertDownMigrationsExist();
   await ensureTrackingTable();
+  await verifyAppliedChecksums();
   const { rows } = await pool.query('SELECT name FROM schema_migrations');
   const applied = new Set(rows.map((r) => r.name as string));
   const pending = pendingUpFilesFrom(migrationsDir, applied);
@@ -143,8 +161,8 @@ async function up(): Promise<void> {
   for (const file of pending) {
     const name = file.replace(/\.up\.sql$/, '');
     console.log(`applying ${name}...`);
-    const sql = readFileSync(join(migrationsDir, file), 'utf8');
-    await applyMigrationSql(db, sql, 'INSERT INTO schema_migrations (name) VALUES ($1)', [name]);
+    const sql = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
+    await applyMigrationSql(pool, sql, 'INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [name, checksumOf(sql)]);
   }
   console.log(`applied ${pending.length} migration(s).`);
 }

@@ -207,9 +207,7 @@ export class PaymentsService {
   }
 
   // Every status is returned, not just 'paid', so the dashboard can show a
-  // held payment with its reason, or an on-chain-voided one as 'voided'
-  // rather than as a realized payment. Totals should count only
-  // status = 'paid'.
+  // held payment with its reason. Totals should count only status = 'paid'.
   // Bounded pagination (issue #245): the old hardcoded LIMIT 25 made anything
   // older unreachable. Defaults keep the previous response shape and size.
   async listForMerchant(merchantId: string, limit = 25, offset = 0) {

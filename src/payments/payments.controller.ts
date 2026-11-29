@@ -4,7 +4,7 @@ import { Throttle } from '@nestjs/throttler';
 import { AuthedRequest, AuthGuard } from '../auth/auth.guard';
 import { listQuerySchema, ListQuery } from '../admin/admin.schemas';
 import { ZodValidationPipe } from '../zod-validation.pipe';
-import { isUuid, nonNegativeIntegerStringSchema, POSTGRES_BIGINT_MAX } from '../common/numeric-validation';
+import { nonNegativeIntegerStringSchema, POSTGRES_BIGINT_MAX } from '../common/numeric-validation';
 import { PaymentsService } from './payments.service';
 
 // Same shape check as deposits.controller.ts's account fields.
