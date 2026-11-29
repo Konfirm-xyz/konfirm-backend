@@ -4,6 +4,7 @@
 // pending, and `down` can revert the most recent migration(s) for real,
 // which the previous `for f in *.sql; do psql -f "$f"; done` approach never
 // could — it had no record of state and no way back.
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pool } from 'pg';
@@ -32,6 +33,9 @@ async function ensureTrackingTableOn(db: Pool): Promise<void> {
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // Existing installs predate the checksum column; add it in place. Rows
+  // applied before this change have NULL and are backfilled on the next `up`.
+  await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
 }
 
 /** @deprecated Use ensureTrackingTableOn(db) */
@@ -42,8 +46,33 @@ async function ensureTrackingTable(): Promise<void> {
 function pendingUpFilesFrom(migrationsDir: string, applied: Set<string>): string[] {
   return readdirSync(migrationsDir)
     .filter((f) => f.endsWith('.up.sql'))
-    .sort()
-    .filter((f) => !applied.has(f.replace(/\.up\.sql$/, '')));
+    .filter((f) => !existsSync(join(dir, f.replace(/\.up\.sql$/, '.down.sql'))))
+    .sort();
+}
+
+function assertDownMigrationsExist(dir: string = MIGRATIONS_DIR): void {
+  const missing = findMissingDownMigrations(dir);
+  if (missing.length > 0) {
+    throw new Error(
+      `missing down-migration(s) for: ${missing.join(', ')} — every .up.sql needs a matching .down.sql`,
+    );
+  }
+}
+
+/** @deprecated Use ensureTrackingTableOn(db) */
+async function ensureTrackingTable(): Promise<void> {
+  await ensureTrackingTableOn(pool);
+}
+
+function pendingUpFilesFrom(migrationsDir: string, applied: Set<string>): string[] {
+  const files = readdirSync(migrationsDir).filter((f) => f.endsWith('.up.sql'));
+  assertUniquePrefixes(files);
+  return files.sort().filter((f) => !applied.has(f.replace(/\.up\.sql$/, '')));
+}
+
+/** @deprecated Use pendingUpFilesFrom(dir, applied) */
+function pendingUpFiles(applied: Set<string>): string[] {
+  return pendingUpFilesFrom(MIGRATIONS_DIR, applied);
 }
 
 /** @deprecated Use pendingUpFilesFrom(dir, applied) */
@@ -133,7 +162,7 @@ async function main(): Promise<void> {
   } else if (cmd === 'down') {
     await down(arg ? Number(arg) : 1, pool, MIGRATIONS_DIR);
   } else {
-    console.error('usage: ts-node db/migrate.ts <up|down> [steps]');
+    console.error('usage: ts-node db/migrate.ts <up|down|check> [steps]');
     process.exitCode = 1;
     return;
   }
@@ -149,3 +178,7 @@ if (require.main === module) {
     })
     .finally(() => pool.end());
 }
+
+// Exported for the checksum regression test, which drives `up` against a
+// throwaway migrations directory.
+export { up as runUp, verifyAppliedChecksums };

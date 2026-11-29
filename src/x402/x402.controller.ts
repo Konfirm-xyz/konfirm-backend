@@ -14,15 +14,15 @@ const paymentRequirementsSchema = z.object({
   amount: z.string(),
   payTo: z.string(),
   maxTimeoutSeconds: z.number(),
-  extra: z.record(z.unknown()).default({}),
+  extra: z.record(z.string(), z.unknown()).default({}),
 });
 
 const paymentPayloadSchema = z.object({
   x402Version: z.number(),
-  resource: z.object({ url: z.string() }).passthrough().optional(),
+  resource: z.looseObject({ url: z.string() }).optional(),
   accepted: paymentRequirementsSchema,
-  payload: z.record(z.unknown()),
-  extensions: z.record(z.unknown()).optional(),
+  payload: z.record(z.string(), z.unknown()),
+  extensions: z.record(z.string(), z.unknown()).optional(),
 });
 
 const x402RequestSchema = z.object({
@@ -78,7 +78,7 @@ export class X402Controller {
       'Rate-limited to 20 req/min (Soroban RPC round-trip). Unauthenticated.',
   })
   @ApiBody(zodBody(x402RequestSchema, 'x402 verify request'))
-  @ApiResponse({ status: 200 | 201, description: 'Verification result (success or failure with reason).' })
+  @ApiResponse({ status: 201, description: 'Verification result (success or failure with reason).' })
   @ApiResponse({ status: 422, description: 'Malformed request body.' })
   verify(@Body(new ZodValidationPipe(x402RequestSchema)) body: X402Request) {
     return this.x402.verify(
@@ -96,7 +96,7 @@ export class X402Controller {
       'Rate-limited to 20 req/min. Unauthenticated.',
   })
   @ApiBody(zodBody(x402RequestSchema, 'x402 settle request'))
-  @ApiResponse({ status: 200 | 201, description: 'Settlement result.' })
+  @ApiResponse({ status: 201, description: 'Settlement result.' })
   @ApiResponse({ status: 422, description: 'Malformed request body.' })
   settle(@Body(new ZodValidationPipe(x402RequestSchema)) body: X402Request) {
     return this.x402.settle(
