@@ -49,7 +49,6 @@ describe('zodToOpenApi', () => {
   });
 
   it('falls back to {} for unsupported types', () => {
-    // z.tuple is not handled by the converter.
     const schema = zodToOpenApi(z.tuple([z.string(), z.number()]));
     expect(schema).toEqual({});
   });
