@@ -1,12 +1,8 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import { AuthedRequest } from '../auth/auth.guard';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { SessionsService } from '../sessions/sessions.service';
 import { SessionsController } from '../sessions/sessions.controller';
-
-const LINK_ID = '11111111-1111-4111-8111-111111111111';
-const PAYER = 'GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB';
 
 describe('PaymentsController.prepareTx', () => {
   const calls: unknown[][] = [];
@@ -107,6 +103,24 @@ describe('PaymentsController other routes', () => {
       await controller.pendingMine(req);
       expect(calls.hasPendingSession).toEqual([['merchant-1']]);
     });
+  });
+});
+
+// The checkout page's /pay/[linkId] route hits these two endpoints with
+// whatever is in the URL. A non-UUID linkId used to reach Postgres and throw
+// on the uuid cast — a 500 (and Sentry capture) instead of a 404.
+describe('malformed linkId handling', () => {
+  it('SessionsService.reserve 404s for a non-UUID linkId', async () => {
+    await expect(new SessionsService().reserve('not-a-uuid', '123')).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('SessionsService.statusFor 404s for a non-UUID linkId', async () => {
+    await expect(new SessionsService().statusFor('not-a-uuid', '123')).rejects.toBeInstanceOf(NotFoundException);
+  });
+
+  it('SessionsController.status 404s for a non-UUID linkId', async () => {
+    const controller = new SessionsController({} as unknown as SessionsService);
+    await expect(controller.status('not-a-uuid', '123')).rejects.toBeInstanceOf(NotFoundException);
   });
 });
 

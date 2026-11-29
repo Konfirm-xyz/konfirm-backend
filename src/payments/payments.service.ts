@@ -8,7 +8,6 @@ import { getEffectiveFeeBps } from '../common/effective-fee';
 import { platformFeeAddress } from '../common/platform-fee';
 import { feeStroops, fromStroops, platformFeeFloor, toStroops } from '../common/money-rules';
 import { HORIZON_URL, NETWORK_PASSPHRASE } from '../common/stellar-network';
-import { assertLinkPayable } from '../common/payable-link';
 import { isUuid } from '../common/numeric-validation';
 
 
