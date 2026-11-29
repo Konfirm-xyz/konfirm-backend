@@ -28,7 +28,7 @@ import { AdminTeamService } from './admin-team.service';
 import { FacilitatorSpendGuardService } from '../facilitator/facilitator-spend-guard.service';
 import { AuthService } from '../auth/auth.service';
 import { zodBody } from '../common/zod-to-openapi';
-import { ActivityQuery, activityQuerySchema } from './admin.schemas';
+import { listQuerySchema, ListQuery } from './admin.schemas';
 
 const passwordResetSchema = z.object({
   reason: z.string().min(3).max(500),
@@ -158,8 +158,8 @@ export class AdminController {
   @ApiQuery({ name: 'offset', required: false, type: 'number', description: 'Pagination offset' })
   @ApiResponse({ status: 200, description: 'Array of merchant records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listMerchants(@Query('status') status?: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
-    return this.merchants.list(status, parsePaginationInt(limit), parsePaginationInt(offset));
+  listMerchants(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
+    return this.merchants.list(query.limit, query.offset);
   }
 
   @Post('merchants/:id/password-reset')
@@ -552,12 +552,8 @@ export class AdminController {
   @ApiQuery({ name: 'offset', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of link records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listLinks(@Query('active') active?: string, @Query('limit') limit?: string, @Query('offset') offset?: string) {
-    if (active !== undefined && active !== '' && active !== 'true' && active !== 'false') {
-      throw new BadRequestException('active must be true or false');
-    }
-    const activeFilter = active === 'true' ? true : active === 'false' ? false : undefined;
-    return this.links.list(activeFilter, parsePaginationInt(limit), parsePaginationInt(offset));
+  listLinks(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
+    return this.links.list(query.limit, query.offset);
   }
 
   // --- Blockchain status ---
@@ -650,7 +646,7 @@ export class AdminController {
   @ApiQuery({ name: 'offset', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of payer address summaries.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listUsers(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery = {}) {
+  listUsers(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
     return this.users.list(query.limit, query.offset);
   }
 
@@ -667,7 +663,7 @@ export class AdminController {
   @ApiQuery({ name: 'offset', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of wallet role objects.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listWallets(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery = {}) {
+  listWallets(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
     return this.wallets.list(query.limit, query.offset);
   }
 
@@ -686,7 +682,7 @@ export class AdminController {
   @ApiQuery({ name: 'limit', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of conversion records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listExchangeRateConversions(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery = {}) {
+  listExchangeRateConversions(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
     return this.exchangeRate.recentConversions(query.limit);
   }
 
@@ -698,7 +694,7 @@ export class AdminController {
   @ApiQuery({ name: 'offset', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of referral records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  listReferrals(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery = {}) {
+  listReferrals(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
     return this.referrals.list(query.limit, query.offset);
   }
 
@@ -805,18 +801,8 @@ export class AdminController {
   @ApiQuery({ name: 'from', required: false, type: 'string', description: 'Only actions at or after this ISO 8601 timestamp' })
   @ApiQuery({ name: 'to', required: false, type: 'string', description: 'Only actions at or before this ISO 8601 timestamp' })
   @ApiResponse({ status: 200, description: 'Array of admin action records.' })
-  @ApiResponse({ status: 400, description: 'Invalid query parameters.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  recentActivity(@Query(new ZodValidationPipe(activityQuerySchema)) query: ActivityQuery) {
-    return this.actions.recent({
-      adminId: query.admin_id,
-      action: query.action,
-      targetType: query.target_type,
-      targetId: query.target_id,
-      from: query.from,
-      to: query.to,
-      limit: query.limit,
-      offset: query.offset,
-    });
+  recentActivity(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery) {
+    return this.actions.recent(query.limit);
   }
 }
