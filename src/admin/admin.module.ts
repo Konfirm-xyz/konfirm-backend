@@ -27,11 +27,10 @@ import { AdminExchangeRateService } from './admin-exchange-rate.service';
 import { AdminReferralsService } from './admin-referrals.service';
 import { AdminBazaarService } from './admin-bazaar.service';
 import { AdminTeamService } from './admin-team.service';
-import { X402Module } from '../x402/x402.module';
 import { WebhooksModule } from '../webhooks/webhooks.module';
 
 @Module({
-  imports: [AdminAuthModule, AuthModule, WithdrawalsModule, FacilitatorModule, X402Module, WebhooksModule],
+  imports: [AdminAuthModule, AuthModule, WithdrawalsModule, FacilitatorModule, WebhooksModule],
   controllers: [AdminController, AdminTreasurySettlementsController],
   providers: [
     AdminTreasurySettlementsService,
