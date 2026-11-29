@@ -4,6 +4,7 @@
 // pending, and `down` can revert the most recent migration(s) for real,
 // which the previous `for f in *.sql; do psql -f "$f"; done` approach never
 // could — it had no record of state and no way back.
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pool } from 'pg';
@@ -25,13 +26,16 @@ export function isNonTransactional(sql: string): boolean {
   return sql.split(/\r?\n/, 1)[0].trim() === NO_TRANSACTION_MARKER;
 }
 
-async function ensureTrackingTable(): Promise<void> {
-  await pool.query(`
+async function ensureTrackingTableOn(db: Pool): Promise<void> {
+  await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       name TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  // Existing installs predate the checksum column; add it in place. Rows
+  // applied before this change have NULL and are backfilled on the next `up`.
+  await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
 }
 
 // Every .up.sql must have a matching .down.sql, otherwise `down` can only
@@ -56,8 +60,38 @@ function assertDownMigrationsExist(): void {
 function pendingUpFiles(applied: Set<string>): string[] {
   return readdirSync(MIGRATIONS_DIR)
     .filter((f) => f.endsWith('.up.sql'))
-    .sort()
-    .filter((f) => !applied.has(f.replace(/\.up\.sql$/, '')));
+    .filter((f) => !existsSync(join(dir, f.replace(/\.up\.sql$/, '.down.sql'))))
+    .sort();
+}
+
+function assertDownMigrationsExist(dir: string = MIGRATIONS_DIR): void {
+  const missing = findMissingDownMigrations(dir);
+  if (missing.length > 0) {
+    throw new Error(
+      `missing down-migration(s) for: ${missing.join(', ')} — every .up.sql needs a matching .down.sql`,
+    );
+  }
+}
+
+/** @deprecated Use ensureTrackingTableOn(db) */
+async function ensureTrackingTable(): Promise<void> {
+  await ensureTrackingTableOn(pool);
+}
+
+function pendingUpFilesFrom(migrationsDir: string, applied: Set<string>): string[] {
+  const files = readdirSync(migrationsDir).filter((f) => f.endsWith('.up.sql'));
+  assertUniquePrefixes(files);
+  return files.sort().filter((f) => !applied.has(f.replace(/\.up\.sql$/, '')));
+}
+
+/** @deprecated Use pendingUpFilesFrom(dir, applied) */
+function pendingUpFiles(applied: Set<string>): string[] {
+  return pendingUpFilesFrom(MIGRATIONS_DIR, applied);
+}
+
+/** @deprecated Use pendingUpFilesFrom(dir, applied) */
+function pendingUpFiles(applied: Set<string>): string[] {
+  return pendingUpFilesFrom(MIGRATIONS_DIR, applied);
 }
 
 // The migration's own SQL and its tracking-table record land in the same
@@ -99,7 +133,7 @@ async function up(): Promise<void> {
   await ensureTrackingTable();
   const { rows } = await pool.query('SELECT name FROM schema_migrations');
   const applied = new Set(rows.map((r) => r.name as string));
-  const pending = pendingUpFiles(applied);
+  const pending = pendingUpFilesFrom(migrationsDir, applied);
 
   if (pending.length === 0) {
     console.log('up to date — nothing to apply.');
@@ -109,8 +143,8 @@ async function up(): Promise<void> {
   for (const file of pending) {
     const name = file.replace(/\.up\.sql$/, '');
     console.log(`applying ${name}...`);
-    const sql = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
-    await applyMigrationSql(pool, sql, 'INSERT INTO schema_migrations (name) VALUES ($1)', [name]);
+    const sql = readFileSync(join(migrationsDir, file), 'utf8');
+    await applyMigrationSql(db, sql, 'INSERT INTO schema_migrations (name) VALUES ($1)', [name]);
   }
   console.log(`applied ${pending.length} migration(s).`);
 }
@@ -126,13 +160,13 @@ async function down(steps: number): Promise<void> {
   }
 
   for (const { name } of rows) {
-    const downFile = join(MIGRATIONS_DIR, `${name}.down.sql`);
+    const downFile = join(migrationsDir, `${name}.down.sql`);
     if (!existsSync(downFile)) {
       throw new Error(`no down-migration found for ${name} (expected ${downFile}) — refusing to leave the tracking table out of sync`);
     }
     console.log(`reverting ${name}...`);
     const sql = readFileSync(downFile, 'utf8');
-    await applyMigrationSql(pool, sql, 'DELETE FROM schema_migrations WHERE name = $1', [name]);
+    await applyMigrationSql(db, sql, 'DELETE FROM schema_migrations WHERE name = $1', [name]);
   }
   console.log(`reverted ${rows.length} migration(s).`);
 }
@@ -140,11 +174,11 @@ async function down(steps: number): Promise<void> {
 async function main(): Promise<void> {
   const [, , cmd, arg] = process.argv;
   if (cmd === 'up') {
-    await up();
+    await up(pool, MIGRATIONS_DIR);
   } else if (cmd === 'down') {
-    await down(arg ? Number(arg) : 1);
+    await down(arg ? Number(arg) : 1, pool, MIGRATIONS_DIR);
   } else {
-    console.error('usage: ts-node db/migrate.ts <up|down> [steps]');
+    console.error('usage: ts-node db/migrate.ts <up|down|check> [steps]');
     process.exitCode = 1;
     return;
   }
@@ -160,3 +194,7 @@ if (require.main === module) {
     })
     .finally(() => pool.end());
 }
+
+// Exported for the checksum regression test, which drives `up` against a
+// throwaway migrations directory.
+export { up as runUp, verifyAppliedChecksums };

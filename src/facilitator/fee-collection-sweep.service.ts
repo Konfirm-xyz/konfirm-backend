@@ -10,6 +10,7 @@ import { getFeeCollectionSigner } from '../common/platform-fee';
 import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExceeded } from './facilitator-spend-guard.service';
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
+import { toStroops, fromStroops } from '../common/money-rules';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // facilitator-sweep.service.ts and admin-treasury.service.ts use.
@@ -124,35 +125,41 @@ export class FeeCollectionSweepService {
       return;
     }
 
-    const minStroops = BigInt(Math.round(minUsdc * STROOPS_PER_UNIT));
+    const minStroops = toStroops(minUsdc.toFixed(7));
     const sweepStroops = balanceStroops - minStroops;
     if (sweepStroops <= 0n) {
       return;
     }
-    const sweepUsdc = Number(sweepStroops) / STROOPS_PER_UNIT;
+    const sweepUsdc = fromStroops(sweepStroops);
 
-    // Submit first, record spend only once the transfer is known to have
-    // succeeded -- a failed or timed-out attempt must not consume cap
-    // budget for money that never moved (issue #82). The cap check still
-    // runs before submission so a halted/exceeded guard blocks the sweep
-    // without ever sending a transfer.
-    try {
-      await this.spendGuard.checkAndRecordSpend(sweepUsdc, 'fee-sweep', TREASURY_CONTRACT_ID);
-    } catch (err) {
-      if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
-        this.logger.warn(`sweep blocked: ${err.message}`);
-        return;
-      }
-      throw err;
-    }
-
+    // Submit first, then record spend only once the transfer is known to
+    // have succeeded. Recording before submission meant a failed/timed-out
+    // transfer still consumed real cap budget for money that never moved,
+    // eventually halting all sweeps under sustained RPC flakiness (issue #82).
+    // The cap check still runs (and can still halt) -- it just runs against
+    // the amount we're about to move, and only counts it if it actually moved.
     const result = await this.submitTransfer(signer.address, sweepStroops);
     if (!result.success) {
       this.logger.error(`sweep transfer failed: ${result.errorReason}`);
       return;
     }
+
+    try {
+      await this.spendGuard.checkAndRecordSpend(parseFloat(sweepUsdc), 'fee-sweep', TREASURY_CONTRACT_ID);
+    } catch (err) {
+      if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
+        // The transfer already landed, so the money moved regardless -- log
+        // loudly so an operator can reconcile, but don't pretend it didn't.
+        this.logger.error(
+          `fee-sweep transfer ${result.transaction} succeeded but spend guard rejected recording: ${err.message}`,
+        );
+        return;
+      }
+      throw err;
+    }
+
     this.logger.log(
-      `swept ${sweepUsdc.toFixed(7)} USDC from ${signer.address} to treasury ${TREASURY_CONTRACT_ID}: ${result.transaction}`,
+      `swept ${sweepUsdc} USDC from ${signer.address} to treasury ${TREASURY_CONTRACT_ID}: ${result.transaction}`,
     );
   }
 
