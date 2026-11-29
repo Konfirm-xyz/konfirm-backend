@@ -46,10 +46,8 @@ export class PaymentsService {
     );
     if (linkRes.rows.length === 0) throw new NotFoundException('link not found');
     const link = linkRes.rows[0];
-    if (!link.active) throw new BadRequestException('link is not active');
-    if (link.expires_at && new Date(link.expires_at) < new Date()) {
-      throw new BadRequestException('link has expired');
-    }
+    // active / expiry / suspended-merchant — shared with SessionsService.reserve().
+    assertLinkPayable(link);
     // A single-use link (reusable = false) accepts exactly one confirmed
     // payment. The reconciler deactivates it after that payment lands, but
     // we guard here too so concurrent checkout attempts against an already-
@@ -68,14 +66,6 @@ export class PaymentsService {
     }
     if (!link.stellar_base_address) {
       throw new BadRequestException('merchant has no Stellar address configured');
-    }
-    // A suspended merchant's links stop accepting payment immediately — the
-    // real teeth of a suspension, not just locking them out of their own
-    // dashboard (see auth.guard.ts). Not restricted to merchant_status =
-    // 'active': a 'pending' (not yet email-verified) merchant can still log
-    // in and accept payments — only 'suspended' blocks checkout.
-    if (link.merchant_status === 'suspended') {
-      throw new BadRequestException('this merchant is not currently accepting payments');
     }
     return link;
   }
@@ -217,8 +207,12 @@ export class PaymentsService {
   }
 
   // Every status is returned, not just 'paid', so the dashboard can show a
-  // held payment with its reason. Totals should count only status = 'paid'.
-  async listForMerchant(merchantId: string) {
+  // held payment with its reason, or an on-chain-voided one as 'voided'
+  // rather than as a realized payment. Totals should count only
+  // status = 'paid'.
+  // Bounded pagination (issue #245): the old hardcoded LIMIT 25 made anything
+  // older unreachable. Defaults keep the previous response shape and size.
+  async listForMerchant(merchantId: string, limit = 25, offset = 0) {
     const { rows } = await pool.query(
       `SELECT p.id, p.muxed_id, p.amount_usdc, p.fee_usdc, p.net_usdc,
               p.asset_code, p.payer_address, p.tx_hash, p.created_at,
@@ -227,9 +221,9 @@ export class PaymentsService {
        FROM payments p
        LEFT JOIN links l ON l.id = p.link_id
        WHERE p.merchant_id = $1
-       ORDER BY p.created_at DESC
-       LIMIT 25`,
-      [merchantId],
+       ORDER BY p.created_at DESC, p.id DESC
+       LIMIT $2 OFFSET $3`,
+      [merchantId, limit, offset],
     );
     return rows;
   }
@@ -257,4 +251,3 @@ export class PaymentsService {
   }
 }
 
-   
