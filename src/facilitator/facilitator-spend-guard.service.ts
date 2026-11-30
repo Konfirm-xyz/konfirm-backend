@@ -89,6 +89,11 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
   }
 
   async checkAndRecordSpend(amountUsdc: number, operation: string, reference?: string): Promise<void> {
+    // Defense at this function's own boundary: a negative or NaN amount would
+    // silently lower the recorded daily total and undermine the cap.
+    if (!Number.isFinite(amountUsdc) || amountUsdc < 0) {
+      throw new Error(`checkAndRecordSpend: invalid amountUsdc ${amountUsdc}`);
+    }
     const client = await pool.connect();
     let transactionOpen = false;
     try {
@@ -219,20 +224,31 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
       pool.query<{ key: string; value: string }>(
         'DELETE FROM facilitator_state WHERE key IN ($1, $2) RETURNING key, value',
         [HALT_KEY, HALT_REASON_KEY],
-      ),
-      pool.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [CAP_OVERRIDE_KEY]),
-      pool.query<{ total: string }>(
+      );
+      const capOverride = await client.query<{ value: string }>('SELECT value FROM facilitator_state WHERE key = $1', [
+        CAP_OVERRIDE_KEY,
+      ]);
+      const spend = await client.query<{ total: string }>(
         `SELECT COALESCE(SUM(amount_usdc), 0) AS total FROM facilitator_spend_log WHERE created_at >= date_trunc('day', NOW())`,
-      ),
-    ]);
-    const byKey = new Map(cleared.rows.map((r) => [r.key, r.value]));
-    const cap = resolveDailyCapConfig(capOverride.rows[0]?.value);
-    return {
-      haltedAt: byKey.get(HALT_KEY) ?? null,
-      haltReason: byKey.get(HALT_REASON_KEY) ?? null,
-      capUsdc: cap.capUsdc,
-      capConfigError: cap.configError,
-      spentTodayUsdc: Number(spend.rows[0].total),
-    };
+      );
+
+      await client.query('COMMIT');
+      transactionOpen = false;
+
+      const byKey = new Map(cleared.rows.map((r) => [r.key, r.value]));
+      const cap = resolveDailyCapConfig(capOverride.rows[0]?.value);
+      return {
+        haltedAt: byKey.get(HALT_KEY) ?? null,
+        haltReason: byKey.get(HALT_REASON_KEY) ?? null,
+        capUsdc: cap.capUsdc,
+        capConfigError: cap.configError,
+        spentTodayUsdc: Number(spend.rows[0].total),
+      };
+    } catch (err) {
+      if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
