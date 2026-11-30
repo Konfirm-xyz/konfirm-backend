@@ -1,3 +1,4 @@
+import { Keypair } from '@stellar/stellar-sdk';
 import { pool } from '../db/pool';
 import { FacilitatorSpendGuardService } from '../facilitator/facilitator-spend-guard.service';
 import { ReconcilerWatchdogService } from './reconciler-watchdog.service';
@@ -41,26 +42,29 @@ describe('ReconcilerWatchdogService', () => {
   });
 
   it('flags a cursor that has not moved, while merchants are active', async () => {
+    // Own the active-merchant fixture so the stalled branch is always
+    // exercised, instead of depending on whatever the test DB holds.
+    const { rows } = await pool.query(
+      `INSERT INTO merchants (email, password_hash, name, status, stellar_base_address)
+       VALUES ($1, 'test', 'watchdog fixture', 'active', $2) RETURNING id`,
+      [fixtureEmail, Keypair.random().publicKey()],
+    );
+    fixtureMerchantId = rows[0].id;
     await pool.query("UPDATE reconciler_state SET updated_at = NOW() - INTERVAL '30 minutes'");
     const r = await svc.check();
-    const active = (await pool.query("SELECT COUNT(*)::int AS n FROM merchants WHERE status = 'active' AND stellar_base_address IS NOT NULL")).rows[0].n;
-    if (active > 0) {
-      expect(r.stalled).toBe(true);
-      expect(errors.length).toBe(1);
-      expect(errors[0]).toMatch(/stalled/);
-    } else {
-      expect(r.stalled).toBe(false);
-    }
+    expect(r.stalled).toBe(true);
+    expect(errors.length).toBe(1);
+    expect(errors[0]).toMatch(/stalled/);
   });
 
   it('logs a failed query through its own logger instead of throwing', async () => {
     const spy = jest.spyOn(pool, 'query').mockRejectedValueOnce(new Error('connection terminated') as never);
     try {
       const r = await svc.check();
-      // check()'s error fallback shape grew two fields (spendGuardHalted,
-      // failedFeeSettlements) after this assertion was written — matches
-      // the real current return in reconciler-watchdog.service.ts's catch
-      // block, not the narrower shape this test still expected.
+      // spendGuardHalted/failedFeeSettlements were added to the real return
+      // shape (reconciler-watchdog.service.ts's catch branch) after this
+      // expectation was written -- confirmed against the current service
+      // code, not assumed; this was a stale expectation, not a bug.
       expect(r).toEqual({ stalled: false, ageMinutes: null, spendGuardHalted: false, failedFeeSettlements: 0 });
       expect(errors.length).toBe(1);
       expect(errors[0]).toMatch(/watchdog check failed: connection terminated/);
