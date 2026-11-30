@@ -216,21 +216,12 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
     capConfigError: string | null;
     spentTodayUsdc: number;
   }> {
-    const client = await pool.connect();
-    let transactionOpen = false;
-    try {
-      await client.query('BEGIN');
-      transactionOpen = true;
-      // Same advisory lock checkAndRecordSpend takes, so a resume can't
-      // interleave with an in-flight spend check and clear a halt that
-      // check is about to set.
-      await client.query('SELECT pg_advisory_xact_lock($1)', [SPEND_GUARD_LOCK_KEY]);
-
-      // Clears the halt flag only -- the day's spend log is deliberately left
-      // intact, so resuming after a breach does not hand back a fresh cap.
-      // RETURNING captures exactly what this DELETE cleared, so the caller can
-      // put it in the audit log -- otherwise the halt reason is gone for good.
-      const cleared = await client.query<{ key: string; value: string }>(
+    // Clears the halt flag only -- the day's spend log is deliberately left
+    // intact, so resuming after a breach does not hand back a fresh cap.
+    // RETURNING captures exactly what this DELETE cleared, so the caller can
+    // put it in the audit log -- otherwise the halt reason is gone for good.
+    const [cleared, capOverride, spend] = await Promise.all([
+      pool.query<{ key: string; value: string }>(
         'DELETE FROM facilitator_state WHERE key IN ($1, $2) RETURNING key, value',
         [HALT_KEY, HALT_REASON_KEY],
       );

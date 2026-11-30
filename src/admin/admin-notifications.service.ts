@@ -71,7 +71,12 @@ export class AdminNotificationsService {
   }
 
   private async settlementFailures(): Promise<AdminNotification[]> {
-    const { rows } = await pool.query<{ id: string; payer_address: string; amount: string; created_at: string }>(
+    const { rows } = await pool.query<{
+      id: string;
+      payer_address: string;
+      amount: string;
+      created_at: string;
+    }>(
       `SELECT id, payer_address, amount, created_at FROM x402_settlements WHERE status = 'failed' ORDER BY created_at DESC LIMIT 50`,
     );
     return rows.map((r) => ({
@@ -79,9 +84,7 @@ export class AdminNotificationsService {
       type: 'x402_settlement_failure' as const,
       severity: 'critical' as const,
       title: 'x402 settlement failed',
-      detail: r.payer_address
-        ? `x402 settlement failed for ${r.payer_address.slice(0, 8)}… (${r.amount} USDC)`
-        : 'x402 settlement failed',
+      detail: `Settlement ${r.id} for ${r.amount} from ${r.payer_address} failed`,
       link: '/admin/settlements',
       created_at: r.created_at,
     }));
