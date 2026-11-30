@@ -141,7 +141,7 @@ export class AdminNotificationsService {
       type: 'stale_attestation' as const,
       severity: 'warning' as const,
       title: 'Attestation overdue',
-      detail: `Payment ${r.id} has been paid for over 24 hours without on-chain attestation`,
+      detail: `Payment ${r.id} has been paid for over 24 hours without an attestation`,
       link: '/admin/payments',
       created_at: r.created_at,
     }));
