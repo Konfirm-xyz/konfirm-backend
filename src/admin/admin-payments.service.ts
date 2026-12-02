@@ -29,7 +29,7 @@ export class AdminPaymentsService {
     return rows;
   }
 
-  async setStatus(id: string, status: 'paid' | 'held' | 'disputed') {
+  async setStatus(id: string, status: 'paid' | 'held' | 'disputed' | 'voided') {
     // The status update and the referral claw-back commit together, so a
     // failure in the claw-back can never leave the payment moved without
     // the reward revoked (mirrors AdminAuthService.changePassword).
