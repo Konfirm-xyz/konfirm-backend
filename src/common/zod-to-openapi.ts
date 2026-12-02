@@ -47,8 +47,10 @@ function convert(schema: z.ZodType): SchemaObject {
     return convert(schema._zod.def.in as z.ZodType);
   }
   if (schema instanceof z.ZodCustom) {
-    // .refine() / .superRefine() — surface the inner schema shape
-    return convert(schema._zod.def.innerType as z.ZodType);
+    // Only reachable for a raw z.custom<T>() (in Zod v4, .refine()/.superRefine()
+    // attach a check to the original schema instead of wrapping it, so those
+    // keep flowing through their own branch above). No inner schema to unwrap.
+    return {};
   }
   if (schema instanceof z.ZodString) {    return buildStringSchema(schema);
   }
@@ -131,6 +133,7 @@ function buildNumberSchema(schema: z.ZodNumber): SchemaObject {
       minimum?: number;
       maximum?: number;
       inclusive?: boolean;
+      format?: string;
     };
     if (def.check === 'greater_than') {
       result.minimum = def.minimum as number;

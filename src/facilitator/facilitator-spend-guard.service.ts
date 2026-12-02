@@ -220,8 +220,12 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
     // intact, so resuming after a breach does not hand back a fresh cap.
     // RETURNING captures exactly what this DELETE cleared, so the caller can
     // put it in the audit log -- otherwise the halt reason is gone for good.
-    const [cleared, capOverride, spend] = await Promise.all([
-      pool.query<{ key: string; value: string }>(
+    const client = await pool.connect();
+    let transactionOpen = false;
+    try {
+      await client.query('BEGIN');
+      transactionOpen = true;
+      const cleared = await client.query<{ key: string; value: string }>(
         'DELETE FROM facilitator_state WHERE key IN ($1, $2) RETURNING key, value',
         [HALT_KEY, HALT_REASON_KEY],
       );

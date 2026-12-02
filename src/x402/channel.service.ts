@@ -109,6 +109,7 @@ export class ChannelService {
     }
 
     const valid = verifyClaimSignature({
+      contractId: CHANNEL_CONTRACT_ID,
       channelId: params.onchainChannelId,
       nonce: params.nonce,
       cumulativeAmount: params.cumulativeAmount,

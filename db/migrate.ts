@@ -74,41 +74,61 @@ async function verifyAppliedChecksums(): Promise<void> {
   }
 }
 
-function pendingUpFiles(applied: Set<string>): string[] {
-  return readdirSync(MIGRATIONS_DIR)
-    .filter((f) => f.endsWith('.up.sql'))
-    .filter((f) => !existsSync(join(dir, f.replace(/\.up\.sql$/, '.down.sql'))))
-    .sort();
+// Every .up.sql must have a matching .down.sql, otherwise `down` can only
+// fail halfway through a revert. Checked before applying anything so a
+// missing pair is caught at startup rather than at rollback time.
+export function validateMigrationPairs(dir: string = MIGRATIONS_DIR): { missingDown: string[] } {
+  const files = readdirSync(dir);
+  const upFiles = files.filter((f) => f.endsWith('.up.sql'));
+  const missingDown: string[] = [];
+  for (const f of upFiles) {
+    const base = f.replace(/\.up\.sql$/, '');
+    const downFile = join(dir, `${base}.down.sql`);
+    if (!existsSync(downFile)) {
+      missingDown.push(base);
+    }
+  }
+  return { missingDown };
 }
 
 function assertDownMigrationsExist(dir: string = MIGRATIONS_DIR): void {
-  const missing = findMissingDownMigrations(dir);
-  if (missing.length > 0) {
+  const { missingDown } = validateMigrationPairs(dir);
+  if (missingDown.length > 0) {
     throw new Error(
-      `missing down-migration(s) for: ${missing.join(', ')} — every .up.sql needs a matching .down.sql`,
+      `missing down-migration(s) for: ${missingDown.join(', ')} — every .up.sql needs a matching .down.sql`,
     );
   }
 }
 
-/** @deprecated Use ensureTrackingTableOn(db) */
-async function ensureTrackingTable(): Promise<void> {
-  await ensureTrackingTableOn(pool);
+// Two files sharing a numeric prefix (e.g. three `023_*`, five `028_*`) sort
+// by their name suffix, so a fresh build applies them in an order that has
+// nothing to do with when they actually landed — and can't be reconciled with
+// the order production already applied them in. Prefixes must be unique.
+export function findDuplicatePrefixes(files: string[]): Map<string, string[]> {
+  const byPrefix = new Map<string, string[]>();
+  for (const file of files) {
+    const match = /^(\d+)_/.exec(file);
+    if (!match) continue;
+    const group = byPrefix.get(match[1]) ?? [];
+    group.push(file);
+    byPrefix.set(match[1], group);
+  }
+  return new Map([...byPrefix].filter(([, group]) => group.length > 1));
+}
+
+export function assertUniquePrefixes(files: string[]): void {
+  const duplicates = findDuplicatePrefixes(files);
+  if (duplicates.size === 0) return;
+  const detail = [...duplicates]
+    .map(([prefix, group]) => `  ${prefix}: ${group.join(', ')}`)
+    .join('\n');
+  throw new Error(`duplicate migration prefixes — renumber so each prefix is unique:\n${detail}`);
 }
 
 function pendingUpFilesFrom(migrationsDir: string, applied: Set<string>): string[] {
   const files = readdirSync(migrationsDir).filter((f) => f.endsWith('.up.sql'));
   assertUniquePrefixes(files);
   return files.sort().filter((f) => !applied.has(f.replace(/\.up\.sql$/, '')));
-}
-
-/** @deprecated Use pendingUpFilesFrom(dir, applied) */
-function pendingUpFiles(applied: Set<string>): string[] {
-  return pendingUpFilesFrom(MIGRATIONS_DIR, applied);
-}
-
-/** @deprecated Use pendingUpFilesFrom(dir, applied) */
-function pendingUpFiles(applied: Set<string>): string[] {
-  return pendingUpFilesFrom(MIGRATIONS_DIR, applied);
 }
 
 // The migration's own SQL and its tracking-table record land in the same
@@ -151,7 +171,7 @@ async function up(): Promise<void> {
   await verifyAppliedChecksums();
   const { rows } = await pool.query('SELECT name FROM schema_migrations');
   const applied = new Set(rows.map((r) => r.name as string));
-  const pending = pendingUpFilesFrom(migrationsDir, applied);
+  const pending = pendingUpFilesFrom(MIGRATIONS_DIR, applied);
 
   if (pending.length === 0) {
     console.log('up to date — nothing to apply.');
@@ -178,13 +198,13 @@ async function down(steps: number): Promise<void> {
   }
 
   for (const { name } of rows) {
-    const downFile = join(migrationsDir, `${name}.down.sql`);
+    const downFile = join(MIGRATIONS_DIR, `${name}.down.sql`);
     if (!existsSync(downFile)) {
       throw new Error(`no down-migration found for ${name} (expected ${downFile}) — refusing to leave the tracking table out of sync`);
     }
     console.log(`reverting ${name}...`);
     const sql = readFileSync(downFile, 'utf8');
-    await applyMigrationSql(db, sql, 'DELETE FROM schema_migrations WHERE name = $1', [name]);
+    await applyMigrationSql(pool, sql, 'DELETE FROM schema_migrations WHERE name = $1', [name]);
   }
   console.log(`reverted ${rows.length} migration(s).`);
 }
@@ -192,9 +212,15 @@ async function down(steps: number): Promise<void> {
 async function main(): Promise<void> {
   const [, , cmd, arg] = process.argv;
   if (cmd === 'up') {
-    await up(pool, MIGRATIONS_DIR);
+    await up();
   } else if (cmd === 'down') {
-    await down(arg ? Number(arg) : 1, pool, MIGRATIONS_DIR);
+    await down(arg ? Number(arg) : 1);
+  } else if (cmd === 'check') {
+    // No database needed: CI runs this before `up` so a duplicate prefix
+    // fails the build with a clear message instead of a confusing apply order.
+    assertUniquePrefixes(readdirSync(MIGRATIONS_DIR).filter((f) => f.endsWith('.up.sql')));
+    assertDownMigrationsExist();
+    console.log('migration prefixes are unique and every .up.sql has a .down.sql.');
   } else {
     console.error('usage: ts-node db/migrate.ts <up|down|check> [steps]');
     process.exitCode = 1;

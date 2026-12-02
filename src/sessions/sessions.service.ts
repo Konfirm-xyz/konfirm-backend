@@ -1,6 +1,7 @@
 import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import { isUuid } from '../common/numeric-validation';
+import { assertLinkPayable } from '../common/payable-link';
 
 @Injectable()
 export class SessionsService {

@@ -66,6 +66,11 @@ export async function isAllowedOnChain(address: string): Promise<boolean> {
       },
       { retries: 1, baseDelayMs: 500, timeoutMs: 8_000 },
     );
+    if (tx.result === undefined) {
+      // eslint-disable-next-line no-console
+      console.warn('[compliance] on-chain check returned no result, failing open');
+      return true;
+    }
     return tx.result;
   } catch (err) {
     // eslint-disable-next-line no-console
@@ -126,6 +131,11 @@ export async function checkComplianceCanary(): Promise<ComplianceCanaryResult> {
       },
       { retries: 1, baseDelayMs: 500, timeoutMs: 8_000 },
     );
+    if (tx.result === undefined) {
+      // eslint-disable-next-line no-console
+      console.warn('[compliance] canary probe returned no result, cannot tell whether screening is running');
+      return { configured: true, ok: null };
+    }
     allowed = tx.result;
   } catch (err) {
     clientPromise = null;
