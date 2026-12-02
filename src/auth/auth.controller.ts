@@ -66,11 +66,6 @@ const confirmEmailSchema = z.object({
 // Tighter limit for flows that send email (same ceiling as forgot-password).
 const EMAIL_CHANGE_THROTTLE = { default: { limit: 5, ttl: 60_000 } };
 
-const changePasswordSchema = z.object({
-  current_password: z.string().min(1),
-  new_password: passwordSchema,
-});
-
 const updateNameSchema = z.object({
   name: z.string().min(1).max(200),
 });
@@ -81,11 +76,6 @@ const requestEmailChangeSchema = z.object({
 });
 
 const confirmEmailChangeSchema = z.object({
-  token: z.string().min(20).max(200),
-});
-
-// Signup email verification token — same shape as the email-change token.
-const confirmEmailSchema = z.object({
   token: z.string().min(20).max(200),
 });
 
@@ -239,39 +229,6 @@ export class AuthController {
     return { ok: true };
   }
 
-  @Post('confirm-email')
-  @HttpCode(200)
-  @Throttle(AUTH_THROTTLE)
-  @ApiOperation({
-    summary: 'Confirm merchant signup email',
-    description:
-      'Validates an email verification token and transitions merchant status from pending to active.',
-  })
-  @ApiBody(zodBody(confirmEmailSchema, 'Confirm email request'))
-  @ApiResponse({ status: 200, description: 'Returns { status: "active" }.' })
-  @ApiResponse({ status: 400, description: 'Token invalid, expired, or already used.' })
-  async confirmEmail(
-    @Body(new ZodValidationPipe(confirmEmailSchema)) body: z.infer<typeof confirmEmailSchema>,
-  ) {
-    return this.auth.confirmEmail(body.token);
-  }
-
-  @Get('confirm-email')
-  @Throttle(AUTH_THROTTLE)
-  @ApiOperation({
-    summary: 'Confirm merchant signup email via link',
-    description:
-      'Validates an email verification token supplied as a query parameter and activates the account.',
-  })
-  @ApiQuery({ name: 'token', required: true, type: 'string', description: 'Verification token from email' })
-  @ApiResponse({ status: 200, description: 'Returns { status: "active" }.' })
-  @ApiResponse({ status: 400, description: 'Token invalid, expired, or already used.' })
-  async confirmEmailQuery(
-    @Query(new ZodValidationPipe(confirmEmailSchema)) query: z.infer<typeof confirmEmailSchema>,
-  ) {
-    return this.auth.confirmEmail(query.token);
-  }
-
   // Revokes server-side as well as clearing the cookie: a copy of the token
   // taken before logout must stop working, not just be forgotten by the browser.
   @Post('logout')
@@ -286,31 +243,6 @@ export class AuthController {
     await this.auth.logout(req.cookies?.[SESSION_COOKIE]);
     res.clearCookie(SESSION_COOKIE);
     return { ok: true };
-  }
-
-  @Post('change-password')
-  @HttpCode(200)
-  @UseGuards(AuthGuard)
-  @Throttle(AUTH_THROTTLE)
-  @ApiCookieAuth('merchant-session')
-  @ApiOperation({
-    summary: 'Change merchant password (issue #246)',
-    description:
-      'Requires the current password. Bumps session_version to invalidate all other active sessions server-side, ' +
-      'and issues a fresh session cookie for the current session.',
-  })
-  @ApiBody(zodBody(changePasswordSchema, 'Change password request'))
-  @ApiResponse({ status: 200, description: 'Password changed. A new konfirm_session cookie is set.' })
-  @ApiResponse({ status: 400, description: 'Current password is incorrect, or the new password is invalid or unchanged.' })
-  @ApiResponse({ status: 401, description: 'Not authenticated.' })
-  async changePassword(
-    @Req() req: AuthedRequest,
-    @Body(new ZodValidationPipe(changePasswordSchema)) body: z.infer<typeof changePasswordSchema>,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const { token, merchant } = await this.auth.changePassword(req.merchant.id, body.current_password, body.new_password);
-    this.setSessionCookie(res, token);
-    return { ok: true, merchant };
   }
 
   @Get('me')
