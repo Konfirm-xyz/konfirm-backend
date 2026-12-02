@@ -94,8 +94,8 @@ export class TeamService {
     );
 
     const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
-    const { rows: merchantRows } = await pool.query('SELECT name FROM merchants WHERE id = $1', [merchantId]);
-    const merchantName = merchantRows[0]?.name ?? 'your team';
+    const { rows: merchantNameRows } = await pool.query('SELECT name FROM merchants WHERE id = $1', [merchantId]);
+    const merchantName = merchantNameRows[0]?.name ?? 'your team';
 
     try {
       await this.mailer.send({
