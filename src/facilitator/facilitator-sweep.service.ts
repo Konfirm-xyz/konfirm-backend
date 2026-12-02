@@ -112,6 +112,7 @@ export class FacilitatorSweepService {
     try {
       const usdc = await getUsdcClient(signer.address);
       const tx = await withRetry(() => usdc.balance({ id: signer.address }), { retries: 1, timeoutMs: 8_000 });
+      if (tx.result === undefined) throw new Error('balance simulation returned no result');
       balanceStroops = tx.result;
     } catch (err) {
       clientPromise = null;
