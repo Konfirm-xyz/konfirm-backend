@@ -35,6 +35,35 @@ function getUsdcClient(): Promise<Client & SacTokenContract> {
 @Injectable()
 export class AdminTreasuryService {
   private readonly logger = new Logger(AdminTreasuryService.name);
+  private readonly horizon = new Horizon.Server(HORIZON_URL);
+
+  // The treasury contract's own account id, derived from its contract id
+  // (Stellar's contract-address derivation: the contract's 32-byte hash
+  // under the "contract" strkey version byte). This is the account whose
+  // USDC trustline a classic Payment must target to fund the contract --
+  // the SAC balance the contract spends from is that account's balance.
+  private treasuryAccountId(): string {
+    const contractHash = StrKey.decodeContract(TREASURY_CONTRACT_ID);
+    return StrKey.encodeEd25519PublicKey(contractHash);
+  }
+
+  // Read-only: does the treasury contract account already hold a USDC
+  // trustline? A contract account can't sign a ChangeTrust itself, so the
+  // trustline has to be sponsored/created out of band (see
+  // scripts/fund-testnet-treasury.mjs). Surfacing it here is what turns
+  // "execute traps with 0 balance" into an actionable admin signal.
+  private async usdcTrustline(): Promise<boolean | null> {
+    try {
+      const account = await withRetry(() => this.horizon.loadAccount(this.treasuryAccountId()), {
+        retries: 1,
+        timeoutMs: 8_000,
+      });
+      const balances = account.balances as Array<{ asset_code?: string; asset_issuer?: string }>;
+      return hasTrustline(balances, new Asset('USDC', USDC_ISSUER));
+    } catch {
+      return null;
+    }
+  }
 
   async status() {
     let usdcBalance: string | null = null;
