@@ -40,25 +40,6 @@ export function attestationBackoffMs(failureCount: number, random: () => number 
   return Math.round(base * (0.8 + 0.4 * random()));
 }
 
-// Retry pacing for a payment whose attestation keeps failing (#68). Without
-// this, a permanently-failing row is re-picked first every sweep (ORDER BY
-// created_at ASC) and can starve newer payments out of every batch. A
-// failure backs off exponentially from one sweep interval up to the cap;
-// past MAX_ATTESTATION_FAILURES the row is dead-lettered -- no longer
-// selected at all -- and left for a human via the stuck-attestation admin
-// notification. Same shape as ChannelKeeperService's keeper backoff.
-const ATTESTATION_BACKOFF_BASE_MS = 2 * 60_000;
-const ATTESTATION_BACKOFF_CAP_MS = 60 * 60_000;
-const MAX_ATTESTATION_FAILURES = 10;
-
-// `failureCount` includes the failure being scheduled (so it's >= 1).
-// +/-20% jitter so rows that started failing together during one RPC outage
-// don't all retry on the same sweep when it recovers.
-export function attestationBackoffMs(failureCount: number, random: () => number = Math.random): number {
-  const base = Math.min(ATTESTATION_BACKOFF_CAP_MS, ATTESTATION_BACKOFF_BASE_MS * 2 ** Math.max(0, failureCount - 1));
-  return Math.round(base * (0.8 + 0.4 * random()));
-}
-
 interface AttestationDueRow {
   id: string;
   payer_address: string;
@@ -285,33 +266,6 @@ export class PaymentAttestationSweeperService {
       );
     } catch (err) {
       this.logger.error(`failed to send payment-confirmed email for payment ${paymentId}: ${err}`);
-    }
-  }
-
-  // `previousFailures` comes from the row read at the start of this sweep;
-  // sweeps never overlap (advisory lock), so nothing else can have changed
-  // it in between. Past MAX_ATTESTATION_FAILURES the row drops out of the
-  // sweep's WHERE clause entirely (dead-lettered) and is only visible to a
-  // human via the stuck-attestation admin notification.
-  private async recordFailure(row: AttestationDueRow, errorReason: string | undefined): Promise<void> {
-    const failures = row.attestation_failure_count + 1;
-    const delayMs = attestationBackoffMs(failures);
-    try {
-      await pool.query(
-        `UPDATE payments
-         SET attestation_failure_count = $2, attestation_last_error = $3,
-             attestation_last_attempt_at = NOW(),
-             attestation_next_attempt_at = NOW() + ($4 * INTERVAL '1 millisecond')
-         WHERE id = $1 AND attested_at IS NULL`,
-        [row.id, failures, errorReason ?? null, delayMs],
-      );
-      if (failures >= MAX_ATTESTATION_FAILURES) {
-        this.logger.error(
-          `payment ${row.id} dead-lettered after ${failures} attestation failures: ${errorReason}`,
-        );
-      }
-    } catch (err) {
-      this.logger.error(`failed to record attestation failure for payment ${row.id}: ${err}`);
     }
   }
 }
