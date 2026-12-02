@@ -51,7 +51,11 @@ describe('ChannelService.claim() (Postgres)', () => {
     const claims = Array.from({ length: 30 }, (_, index) => {
       const nonce = BigInt(index + 1);
       const cumulativeAmount = nonce * 1_000n;
-      return { nonce, cumulativeAmount, signature: sign(null, claimPayload(onchainChannelId, nonce, cumulativeAmount), privateKey) };
+      return {
+        nonce,
+        cumulativeAmount,
+        signature: sign(null, claimPayload(CHANNEL_CONTRACT_ID, onchainChannelId, nonce, cumulativeAmount), privateKey),
+      };
     });
 
     const results = await concurrentCalls(claims.length, (index) => channel.claim({ onchainChannelId, ...claims[index] }));
@@ -83,7 +87,7 @@ describe('ChannelService.claim() (Postgres)', () => {
       onchainChannelId,
       nonce,
       cumulativeAmount,
-      signature: sign(null, claimPayload(onchainChannelId, nonce, cumulativeAmount), privateKey),
+      signature: sign(null, claimPayload(CHANNEL_CONTRACT_ID, onchainChannelId, nonce, cumulativeAmount), privateKey),
     });
 
     await expect(channel.claim(signed(5n, 500n))).resolves.toEqual({ accepted: true });

@@ -1,16 +1,21 @@
 import { createPublicKey, verify as verifyEd25519 } from 'node:crypto';
 
 // Mirrors konfirm-contracts/contracts/channel/src/lib.rs's claim_payload
-// exactly — domain tag + big-endian channel_id (u64) + nonce (u64) +
-// cumulative_amount (i128). Verified byte-for-byte against a real
-// Rust-signed test vector (extracted from the contract's own
-// checkpoint_accepts_a_real_signed_claim test) before this was trusted:
-// Node's ed25519 verification of that real signature against this exact
-// encoding returns true. Get this wrong and every claim either falsely
-// rejects (netting breaks) or — far worse — falsely accepts (a forged
-// claim pays out), so this stays a single, tested source of truth rather
-// than being reimplemented at each call site.
+// exactly — domain tag + the contract's own 56-byte strkey address +
+// big-endian channel_id (u64) + nonce (u64) + cumulative_amount (i128).
+// The contract address binds a claim to this one deployed instance, so a
+// signature can't be replayed against a different deployment of the same
+// contract code. Verified byte-for-byte against a real Rust-signed test
+// vector (extracted from the contract's own claim_payload + a fixed test
+// signing key) before this was trusted: Node's ed25519 verification of
+// that real signature against this exact encoding returns true. Get this
+// wrong and every claim either falsely rejects (netting breaks) or — far
+// worse — falsely accepts (a forged claim pays out), so this stays a
+// single, tested source of truth rather than being reimplemented at each
+// call site.
 const DOMAIN_TAG = Buffer.from('KONFIRM_CHAN_V1', 'ascii');
+
+const CONTRACT_STRKEY_LENGTH = 56;
 
 // Rust's i128::to_be_bytes() is always a fixed 16-byte, two's-complement,
 // big-endian encoding. Node has no built-in primitive at this width —
@@ -35,8 +40,22 @@ function u64ToBEBytes(value: bigint): Buffer {
   return buf;
 }
 
-export function claimPayload(channelId: bigint, nonce: bigint, cumulativeAmount: bigint): Buffer {
-  return Buffer.concat([DOMAIN_TAG, u64ToBEBytes(channelId), u64ToBEBytes(nonce), i128ToBEBytes(cumulativeAmount)]);
+export function claimPayload(
+  contractId: string,
+  channelId: bigint,
+  nonce: bigint,
+  cumulativeAmount: bigint,
+): Buffer {
+  if (contractId.length !== CONTRACT_STRKEY_LENGTH) {
+    throw new Error(`contractId must be a ${CONTRACT_STRKEY_LENGTH}-char strkey, got ${contractId.length}`);
+  }
+  return Buffer.concat([
+    DOMAIN_TAG,
+    Buffer.from(contractId, 'ascii'),
+    u64ToBEBytes(channelId),
+    u64ToBEBytes(nonce),
+    i128ToBEBytes(cumulativeAmount),
+  ]);
 }
 
 // Ed25519 raw public keys (the 32 bytes Soroban's BytesN<32> stores) need
@@ -46,13 +65,14 @@ export function claimPayload(channelId: bigint, nonce: bigint, cumulativeAmount:
 const ED25519_SPKI_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
 export function verifyClaimSignature(params: {
+  contractId: string;
   channelId: bigint;
   nonce: bigint;
   cumulativeAmount: bigint;
   payerPubkey: Buffer;
   signature: Buffer;
 }): boolean {
-  const payload = claimPayload(params.channelId, params.nonce, params.cumulativeAmount);
+  const payload = claimPayload(params.contractId, params.channelId, params.nonce, params.cumulativeAmount);
   const spki = Buffer.concat([ED25519_SPKI_PREFIX, params.payerPubkey]);
   const publicKey = createPublicKey({ key: spki, format: 'der', type: 'spki' });
   return verifyEd25519(null, payload, publicKey, params.signature);
