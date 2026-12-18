@@ -65,12 +65,12 @@ export function initSentry(): void {
   });
 }
 
-export function captureException(exception: unknown): void {
+export function captureException(exception: unknown, context?: { tags?: Record<string, string> }): void {
   // Convention: never attach extra properties to an Error you don't want in
   // Sentry. The Node SDK serializes an Error's own enumerable properties as
   // extra context; `beforeSend` scrubs unknown keys as a safety net, but the
   // primary defense is not attaching sensitive data in the first place.
-  Sentry.captureException(exception);
+  Sentry.captureException(exception, context);
 }
 
 // For operational alerts that aren't exceptions (a stalled reconciler, a

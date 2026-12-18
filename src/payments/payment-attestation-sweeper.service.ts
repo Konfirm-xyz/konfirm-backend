@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail } from '../mail/mailer';
+import { runCronJob } from '../observability/cron-job';
 import { PaymentAttestationService } from './payment-attestation.service';
 
 // Arbitrary but stable pg_advisory_lock key -- namespaced away from
@@ -66,25 +67,25 @@ export class PaymentAttestationSweeperService {
 
   @Cron('*/2 * * * *')
   async sweep(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        ATTESTATION_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        // Another sweep -- or another api replica -- is already running.
-        return;
-      }
+    await runCronJob('payment-attestation-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doSweep();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          ATTESTATION_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          // Another sweep -- or another api replica -- is already running.
+          return;
+        }
+        try {
+          await this.doSweep();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [ATTESTATION_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [ATTESTATION_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   // Reconciles on-chain voids back into Postgres: a payment that was voided
@@ -94,22 +95,22 @@ export class PaymentAttestationSweeperService {
   // the join key.
   @Cron('*/5 * * * *')
   async sweepVoids(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        VOID_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) return;
+    await runCronJob('payment-void-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doVoidSweep();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          VOID_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) return;
+        try {
+          await this.doVoidSweep();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [VOID_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [VOID_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`void sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   private async doVoidSweep(): Promise<void> {

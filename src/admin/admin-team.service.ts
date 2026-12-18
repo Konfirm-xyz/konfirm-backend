@@ -25,12 +25,24 @@ export class AdminTeamService {
     const { rows: pendingInvites } = await pool.query(
       `SELECT id, email, role, expires_at, created_at
        FROM member_invites
-       WHERE merchant_id = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE merchant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        ORDER BY created_at DESC`,
       [merchantId],
     );
 
     return { members, pendingInvites };
+  }
+
+  // Admin-level invite revocation: no owner-role check, so an operator can
+  // cancel an invite on a compromised account. Only open invites match.
+  async revokeInvite(merchantId: string, inviteId: string): Promise<void> {
+    const { rows } = await pool.query(
+      `UPDATE member_invites SET revoked_at = NOW()
+       WHERE id = $1 AND merchant_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+       RETURNING id`,
+      [inviteId, merchantId],
+    );
+    if (rows.length === 0) throw new NotFoundException('invite not found');
   }
 
   // Admin-level member removal: no role check, no last-owner guard —
