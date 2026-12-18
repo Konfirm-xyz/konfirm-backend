@@ -12,8 +12,25 @@ use uuid::Uuid;
 // the commit" discipline, now against the actual schema.
 
 const DB_ACQUIRE_TIMEOUT_SECS: u64 = 10;
+const DB_MAX_CONNECTIONS_DEFAULT: u32 = 5;
+const DB_MAX_CONNECTIONS_ENV: &str = "RECONCILER_DB_MAX_CONNECTIONS";
 // A static literal: sqlx only accepts &'static str as query text.
 const DB_STATEMENT_TIMEOUT_SQL: &str = "SET statement_timeout = '30s'";
+
+/// Pure parsing of `RECONCILER_DB_MAX_CONNECTIONS`: unset means the default,
+/// anything else must be a positive integer. Kept free of env access so it's
+/// unit-testable.
+fn parse_max_connections(raw: Option<&str>) -> Result<u32> {
+    let Some(raw) = raw else {
+        return Ok(DB_MAX_CONNECTIONS_DEFAULT);
+    };
+    let n: u32 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("{DB_MAX_CONNECTIONS_ENV} must be a positive integer, got {raw:?}"))?;
+    anyhow::ensure!(n > 0, "{DB_MAX_CONNECTIONS_ENV} must be at least 1, got 0");
+    Ok(n)
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -76,8 +93,9 @@ impl Store {
         // TCP connection) blocks a store.* .await forever inside a
         // merchant's polling loop. Bounded, it surfaces as an Err the
         // supervisor already logs and backs off from.
+        let max_connections = parse_max_connections(std::env::var(DB_MAX_CONNECTIONS_ENV).ok().as_deref())?;
         let pool = PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(DB_ACQUIRE_TIMEOUT_SECS))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
@@ -90,6 +108,7 @@ impl Store {
             .connect(database_url)
             .await
             .context("failed to connect to Postgres")?;
+        tracing::info!(max_connections, "reconciler Postgres pool ready");
         Ok(Self { pool })
     }
 
@@ -560,6 +579,30 @@ mod test {
         // the function's actual contract) must not accidentally activate
         // a discount that was never granted.
         assert_eq!(resolve_effective_fee_bps(10, None, true, Some(Decimal::from(500)), Decimal::from(0)), 10);
+    }
+
+    #[test]
+    fn max_connections_unset_uses_default() {
+        assert_eq!(parse_max_connections(None).unwrap(), DB_MAX_CONNECTIONS_DEFAULT);
+    }
+
+    #[test]
+    fn max_connections_parses_positive_integer_with_whitespace() {
+        assert_eq!(parse_max_connections(Some("20")).unwrap(), 20);
+        assert_eq!(parse_max_connections(Some(" 7\n")).unwrap(), 7);
+    }
+
+    #[test]
+    fn max_connections_rejects_zero() {
+        assert!(parse_max_connections(Some("0")).is_err());
+    }
+
+    #[test]
+    fn max_connections_rejects_non_numeric_and_negative() {
+        assert!(parse_max_connections(Some("")).is_err());
+        assert!(parse_max_connections(Some("five")).is_err());
+        assert!(parse_max_connections(Some("-3")).is_err());
+        assert!(parse_max_connections(Some("5.0")).is_err());
     }
 }
 

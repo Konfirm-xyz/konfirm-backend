@@ -176,6 +176,8 @@ impl CursorKey {
 }
 
 async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Result<()> {
+    // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
+    money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
     let horizon = HorizonClient::new(&horizon_url());
 
@@ -233,6 +235,8 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
 // but a single merchant's transient Horizon trouble no longer takes any
 // other merchant's polling down with it — see watch_merchant_supervised.
 async fn watch_all(interval_secs: u64) -> Result<()> {
+    // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
+    money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
     spawn_liveness_watchdog();
 
@@ -554,7 +558,7 @@ async fn poll_once(
             } else if fee_paging_token.is_some() {
                 ("collected", None, fee_usdc)
             } else {
-                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor());
+                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor()?);
                 let owed_usd = match applied_rate {
                     Some(rate) => owed * rate,
                     None => owed,
