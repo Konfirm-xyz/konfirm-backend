@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -24,6 +24,21 @@ pub struct Store {
 pub struct Merchant {
     pub id: Uuid,
     pub fee_bps: i32,
+}
+
+pub enum SeedOutcome {
+    Created(Merchant),
+    /// An existing merchant's address was overwritten (`--force`). `previous_address`
+    /// is `None` if the row had no address before.
+    Overwritten { merchant: Merchant, previous_address: Option<String> },
+}
+
+impl SeedOutcome {
+    pub fn merchant(&self) -> &Merchant {
+        match self {
+            SeedOutcome::Created(merchant) | SeedOutcome::Overwritten { merchant, .. } => merchant,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -93,24 +108,49 @@ impl Store {
         Ok(Self { pool })
     }
 
-    pub async fn upsert_merchant_by_stellar_address(
+    /// Creates the merchant row for `email`. If one already exists, this errors
+    /// unless `force` is set, in which case its payout address is overwritten and
+    /// the previous address is returned so the caller can log the change.
+    pub async fn seed_merchant(
         &self,
         stellar_base_address: &str,
         email: &str,
         name: &str,
-    ) -> Result<Merchant> {
-        let row = sqlx::query_as::<_, (Uuid, i32)>(
+        force: bool,
+    ) -> Result<SeedOutcome> {
+        let created = sqlx::query_as::<_, (Uuid, i32)>(
             "INSERT INTO merchants (email, password_hash, name, stellar_base_address)
              VALUES ($1, 'demo-harness-no-login', $2, $3)
-             ON CONFLICT (email) DO UPDATE SET stellar_base_address = excluded.stellar_base_address
+             ON CONFLICT (email) DO NOTHING
              RETURNING id, fee_bps",
         )
         .bind(email)
         .bind(name)
         .bind(stellar_base_address)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((id, fee_bps)) = created {
+            return Ok(SeedOutcome::Created(Merchant { id, fee_bps }));
+        }
+        if !force {
+            bail!("merchant with this email already exists");
+        }
+        // The previous address is read in the same statement as the update, so
+        // the value reported back is exactly the one this overwrote.
+        let (id, fee_bps, previous) = sqlx::query_as::<_, (Uuid, i32, Option<String>)>(
+            "WITH previous AS (
+               SELECT id, stellar_base_address FROM merchants WHERE email = $1 FOR UPDATE
+             )
+             UPDATE merchants m SET stellar_base_address = $2
+             FROM previous p
+             WHERE m.id = p.id
+             RETURNING m.id, m.fee_bps, p.stellar_base_address",
+        )
+        .bind(email)
+        .bind(stellar_base_address)
         .fetch_one(&self.pool)
         .await?;
-        Ok(Merchant { id: row.0, fee_bps: row.1 })
+        Ok(SeedOutcome::Overwritten { merchant: Merchant { id, fee_bps }, previous_address: previous })
     }
 
     pub async fn find_merchant_by_stellar_address(&self, address: &str) -> Result<Option<Merchant>> {
@@ -579,7 +619,7 @@ mod db_tests {
         let store = Store::connect(&url).await.unwrap();
         let email = format!("owed-{}@example.com", Uuid::new_v4());
         let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
-        let merchant = store.upsert_merchant_by_stellar_address(address, &email, "Owed Test").await.unwrap();
+        let merchant = store.seed_merchant(address, &email, "Owed Test", false).await.unwrap().merchant().clone();
 
         let paging = format!("owed-paging-{}", Uuid::new_v4());
         let owed = Decimal::from_str("0.0100000").unwrap();
@@ -633,7 +673,7 @@ mod db_tests {
         let store = Store::connect(&url).await.unwrap();
         let email = format!("dup-{}@example.com", Uuid::new_v4());
         let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
-        let merchant = store.upsert_merchant_by_stellar_address(address, &email, "Dup Test").await.unwrap();
+        let merchant = store.seed_merchant(address, &email, "Dup Test", false).await.unwrap().merchant().clone();
         let verdict = Verdict { status: "paid", flag_reason: None };
 
         let record = |paging: String, tx: &'static str| {
