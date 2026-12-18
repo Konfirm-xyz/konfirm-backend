@@ -1,5 +1,5 @@
 /// <reference path="../common/stellar-sdk-contract.d.ts" />
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Address, BASE_FEE, Contract, Networks, TransactionBuilder, nativeToScVal, rpc } from '@stellar/stellar-sdk';
 import { Client } from '@stellar/stellar-sdk/contract';
@@ -10,7 +10,8 @@ import { getFeeCollectionSigner } from '../common/platform-fee';
 import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExceeded } from './facilitator-spend-guard.service';
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
-import { toStroops, fromStroops } from '../common/money-rules';
+import { fromStroops } from '../common/money-rules';
+import { parseMinBalanceEnv } from '../common/env-amount';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // facilitator-sweep.service.ts and admin-treasury.service.ts use.
@@ -76,18 +77,39 @@ function getUsdcClient(publicKey: string): Promise<Client & SacTokenContract> {
  * railway.json class of bug this project already hit once.
  */
 @Injectable()
-export class FeeCollectionSweepService {
+export class FeeCollectionSweepService implements OnModuleInit {
   private readonly logger = new Logger(FeeCollectionSweepService.name);
 
   constructor(private readonly spendGuard: FacilitatorSpendGuardService) {}
+
+  // Surface a bad minimum at boot rather than only when the cron first fires.
+  onModuleInit(): void {
+    const name = 'PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE';
+    const raw = process.env[name];
+    if (raw !== undefined && parseMinBalanceEnv(name) === null) {
+      this.logger.error(
+        `${name}=${JSON.stringify(raw)} is not a valid non-negative USDC amount with at most 7 decimals -- sweeps will be skipped until this is fixed`,
+      );
+    }
+  }
 
   @Cron('*/30 * * * *')
   async sweep(): Promise<void> {
     // Unset means "not configured", not "sweep everything" -- same
     // conservative default as FacilitatorSweepService.
-    const minUsdcRaw = process.env.PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE;
-    if (minUsdcRaw === undefined) {
-      this.logger.debug('PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
+    const minStroops = parseMinBalanceEnv('PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE');
+    if (minStroops === null) {
+      const minUsdcRaw = process.env.PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE;
+      if (minUsdcRaw === undefined) {
+        this.logger.debug('PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
+      } else {
+        // Present but unusable (empty, whitespace, negative, NaN, too many
+        // decimals): fail closed. Number('') === 0 would otherwise sweep the
+        // whole balance instead of keeping a minimum.
+        this.logger.error(
+          `PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE=${JSON.stringify(minUsdcRaw)} is not a valid non-negative USDC amount with at most 7 decimals -- skipping sweep`,
+        );
+      }
       return;
     }
 
@@ -100,7 +122,7 @@ export class FeeCollectionSweepService {
         return;
       }
       try {
-        await this.doSweep(Number(minUsdcRaw));
+        await this.doSweep(minStroops);
       } finally {
         await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
       }
@@ -111,7 +133,7 @@ export class FeeCollectionSweepService {
     }
   }
 
-  private async doSweep(minUsdc: number): Promise<void> {
+  private async doSweep(minStroops: bigint): Promise<void> {
     const signer = getFeeCollectionSigner();
 
     let balanceStroops: bigint;
@@ -126,7 +148,6 @@ export class FeeCollectionSweepService {
       return;
     }
 
-    const minStroops = toStroops(minUsdc.toFixed(7));
     const sweepStroops = balanceStroops - minStroops;
     if (sweepStroops <= 0n) {
       return;

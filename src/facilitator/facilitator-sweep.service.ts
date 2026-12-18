@@ -1,5 +1,5 @@
 /// <reference path="../common/stellar-sdk-contract.d.ts" />
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import {
   Account,
@@ -19,7 +19,8 @@ import { getFacilitatorSigner, withFacilitatorSubmissionLock } from '../common/f
 import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExceeded } from './facilitator-spend-guard.service';
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
-import { toStroops, fromStroops } from '../common/money-rules';
+import { fromStroops } from '../common/money-rules';
+import { parseMinBalanceEnv } from '../common/env-amount';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // admin-treasury.service.ts and @x402/stellar's own ExactStellarScheme use.
@@ -66,10 +67,21 @@ function getUsdcClient(publicKey: string): Promise<Client & SacTokenContract> {
  * already hit once, for no benefit here.
  */
 @Injectable()
-export class FacilitatorSweepService {
+export class FacilitatorSweepService implements OnModuleInit {
   private readonly logger = new Logger(FacilitatorSweepService.name);
 
   constructor(private readonly spendGuard: FacilitatorSpendGuardService) {}
+
+  // Surface a bad minimum at boot rather than only when the cron first fires.
+  onModuleInit(): void {
+    const name = 'FACILITATOR_SWEEP_MIN_USDC_BALANCE';
+    const raw = process.env[name];
+    if (raw !== undefined && parseMinBalanceEnv(name) === null) {
+      this.logger.error(
+        `${name}=${JSON.stringify(raw)} is not a valid non-negative USDC amount with at most 7 decimals -- sweeps will be skipped until this is fixed`,
+      );
+    }
+  }
 
   @Cron('*/30 * * * *')
   async sweep(): Promise<void> {
@@ -78,9 +90,19 @@ export class FacilitatorSweepService {
     // failure mode (it still needs USDC/XLM for the next settlement);
     // skipping the sweep is the safe default until an operator explicitly
     // sets a minimum to preserve.
-    const minUsdcRaw = process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE;
-    if (minUsdcRaw === undefined) {
-      this.logger.debug('FACILITATOR_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
+    const minStroops = parseMinBalanceEnv('FACILITATOR_SWEEP_MIN_USDC_BALANCE');
+    if (minStroops === null) {
+      const minUsdcRaw = process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE;
+      if (minUsdcRaw === undefined) {
+        this.logger.debug('FACILITATOR_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
+      } else {
+        // Present but unusable (empty, whitespace, negative, NaN, too many
+        // decimals): fail closed. Number('') === 0 would otherwise sweep the
+        // whole balance instead of keeping a minimum.
+        this.logger.error(
+          `FACILITATOR_SWEEP_MIN_USDC_BALANCE=${JSON.stringify(minUsdcRaw)} is not a valid non-negative USDC amount with at most 7 decimals -- skipping sweep`,
+        );
+      }
       return;
     }
 
@@ -94,7 +116,7 @@ export class FacilitatorSweepService {
         return;
       }
       try {
-        await this.doSweep(Number(minUsdcRaw));
+        await this.doSweep(minStroops);
       } finally {
         await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
       }
@@ -105,7 +127,7 @@ export class FacilitatorSweepService {
     }
   }
 
-  private async doSweep(minUsdc: number): Promise<void> {
+  private async doSweep(minStroops: bigint): Promise<void> {
     const signer = await getFacilitatorSigner();
 
     let balanceStroops: bigint;
@@ -120,7 +142,6 @@ export class FacilitatorSweepService {
       return;
     }
 
-    const minStroops = toStroops(minUsdc.toFixed(7));
     const sweepStroops = balanceStroops - minStroops;
     if (sweepStroops <= 0n) {
       return;

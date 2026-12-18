@@ -52,6 +52,34 @@ describe('FacilitatorSweepService', () => {
     expect(submitTransfer).not.toHaveBeenCalled();
   });
 
+  it.each(['', '   ', '\t'])('skips the sweep and logs an error for an empty minimum value %p', async (raw) => {
+    process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE = raw;
+    const logError = jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined);
+    await service.sweep();
+    expect(usdc.balance).not.toHaveBeenCalled();
+    expect(submitTransfer).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalled();
+    logError.mockRestore();
+  });
+
+  it.each(['abc', '-1', '1e3', '0x10', '1.12345678'])('skips the sweep and logs an error for the invalid minimum value %p', async (raw) => {
+    process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE = raw;
+    const logError = jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined);
+    await expect(service.sweep()).resolves.toBeUndefined();
+    expect(usdc.balance).not.toHaveBeenCalled();
+    expect(submitTransfer).not.toHaveBeenCalled();
+    expect(logError).toHaveBeenCalled();
+    logError.mockRestore();
+  });
+
+  it('onModuleInit logs an error for an invalid configured minimum', () => {
+    process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE = 'abc';
+    const logError = jest.spyOn((service as any).logger, 'error').mockImplementation(() => undefined);
+    service.onModuleInit();
+    expect(logError).toHaveBeenCalled();
+    logError.mockRestore();
+  });
+
   it('skips the run while another sweep holds the lock', async () => {
     const holder = await pool.connect();
     try {
