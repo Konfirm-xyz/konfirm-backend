@@ -151,8 +151,13 @@ DATABASE_URL=postgres://you@localhost:5432/konfirm_dev \
 | Command | Usage | Purpose |
 |---|---|---|
 | `seed-merchant` | `seed-merchant <stellar_address> <email> [name]` | Create/update a merchant row directly (bypasses signup — useful for scripted setup) |
-| `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to this address and record confirmed ones |
-| `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the Horizon paging cursor — a deliberate recovery/replay escape hatch, not a routine command |
+| `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to one address and record confirmed ones (single-merchant, for local debugging) |
+| `watch-all` | `watch-all [interval_secs=3]` | Production's entrypoint: poll Horizon for every `active` merchant concurrently in one process, re-reading the merchants table every 60s to pick up newly active or suspended merchants |
+| `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the legacy global `cursor` key that `watch` reads — a deliberate recovery/replay escape hatch, not a routine command |
+
+`watch-all` keeps each merchant's Horizon paging cursor in its own `reconciler_state` row, keyed `cursor:<merchant_id>`. A merchant with no row starts from `'now'`. For the one merchant named by `MERCHANT_STELLAR_ADDRESS`, if set, `watch-all` copies the legacy `cursor` value into its `cursor:<id>` key on startup, but only when that key doesn't exist yet. No other merchant inherits the legacy cursor, because Horizon paging tokens are real ledger positions and another merchant's progress would skip history.
+
+`set-cursor` only writes the legacy `cursor` key, so it affects `watch` alone. Under `watch-all` it has no effect.
 
 `watch` keeps polling continuously — it only stops on hitting `max_polls` (default 20; the production Docker image defaults this to a very large number via `RECONCILER_MAX_POLLS`, see [Deployment](#deployment)) or a real error. It used to exit after its very first match (a "demo" convenience from early in this project's life); that behavior was removed once this was actually being deployed, since restarting the whole process — reconnecting to Postgres, re-resolving the merchant — after every single payment was real overhead a production reconciler shouldn't pay. For a long-running local session, still wrap it in a restart loop (`while true; do cargo run -- watch ...; done`) as a safety net against an unhandled error, same as production relies on the hosting platform's own restart-on-exit policy for the same reason.
 
@@ -611,7 +616,7 @@ one, not a generic template.
 - **Testnet only, and enforced.** `STELLAR_NETWORK=mainnet` is refused at boot. Horizon and RPC endpoints are configurable, but the USDC/EURC issuers, contract ids, USDC SAC id, and testnet anchor are still testnet values. The full list is in `src/common/stellar-network.ts`. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
 - **XLM, USDC, and EURC.** All three resolve through `resolveAsset()` and get real fee/net USD math via the reconciler's live order-book conversion (see `reconciler/src/horizon.rs`'s `xlm_usdc_rate`/`eurc_usdc_rate`) — no other currency is wired up.
 - **SEP-7/QR compliance screening is after-the-fact, not preventive** — by the time the reconciler can check it, the payment has already landed on-chain. See [Compliance](#compliance) for the full design; this is an architectural ceiling of the SEP-7 flow itself, not something a code change on Konfirm's side can move earlier.
-- **The reconciler watches one merchant address per process.** Fine for a pilot; a real deployment needs either one process per merchant or a multi-account watch loop.
+- **`watch-all` runs every active merchant in one process**, so a crash or restart pauses all of them together. The shipped `reconciler/Dockerfile` still runs single-merchant `watch` for `MERCHANT_STELLAR_ADDRESS` until the Dockerfile entrypoint is switched (#487).
 - Fails open, loudly, if the compliance contract is unreachable (logged, never silent) — a deliberate choice, not an oversight.
 - **The compliance blocklist and reconciler rewind guard don't reach the SEP-7/QR checkout path or process-level coordination respectively** — see the [Admin](#admin) section above for exactly what each does and doesn't cover.
 - **Withdrawal-attempt tracking is visibility only** — Konfirm has no authority over the anchor's own transaction state, so there's no admin "resolve this" action, only a record of what the anchor last reported.
