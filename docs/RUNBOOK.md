@@ -156,6 +156,9 @@ Note the date and migration range you verified in the PR description.
 
 ## Accepted dependency advisories (reconciler)
 
+The accepted advisories are listed with reasons in `reconciler/audit.toml`. CI runs
+`cargo audit --deny warnings` in `reconciler/` and fails on any advisory not listed there.
+
 `cd reconciler && cargo audit` is expected to report exactly one accepted item after a plain
 `cargo update`: `h2 0.3.27` (and `rustls-pemfile 1.0.4`), pulled in transitively by
 `soroban-client 0.6.0` via its older `reqwest 0.11` / `hyper 0.14` stack. `soroban-client` 0.6.0 is

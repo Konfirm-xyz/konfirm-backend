@@ -98,6 +98,11 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit -p .
 
+      # Catches base-image or Dockerfile regressions (e.g. a Node version the
+      # engines field doesn't allow) before they reach a deploy.
+      - name: Build root Docker image
+        run: docker build -t konfirm-api .
+
       # Fast suite: unit and e2e specs that only touch the local Postgres.
       # This gates the merge.
       - name: Run tests
@@ -119,19 +124,36 @@ jobs:
       # (verdict.rs, store.rs, horizon.rs, compliance.rs, muxed.rs) existed
       # but had zero CI coverage. ubuntu-latest ships a Rust toolchain, so
       # no extra setup action is needed. A build failure always blocks —
-      # code that doesn't compile is definitely broken. Test failures are
-      # reported but don't block the merge, same reasoning as "Run tests
-      # (live testnet)" above: several of these tests (horizon.rs order-book
-      # rates, compliance.rs, store.rs db_tests) call the real Stellar
-      # testnet or this job's own Postgres rather than being mocked.
+      # code that doesn't compile is definitely broken.
       - name: Build reconciler (Rust)
         working-directory: reconciler
         run: cargo build --locked
 
-      - name: Test reconciler (Rust)
+      # Offline tests only (verdict, money golden vectors, muxed, store fee
+      # rules, horizon/compliance fail-open) — these block the merge.
+      # Live-testnet and Postgres tests are #[ignore]d and run in the next step.
+      - name: Test reconciler offline (Rust)
         working-directory: reconciler
-        run: cargo test --locked -- --include-ignored
+        run: cargo test --locked
+
+      # Live testnet (horizon.rs, compliance.rs) and this job's Postgres
+      # (store.rs db_tests) — reported but non-blocking, since a testnet or
+      # Friendbot hiccup shouldn't fail every PR.
+      - name: Test reconciler live/db (Rust)
+        working-directory: reconciler
+        run: cargo test --locked -- --ignored
         continue-on-error: true
+
+      # RustSec audit of the reconciler's dependencies. Accepted advisories live
+      # in reconciler/audit.toml with reasons (see docs/RUNBOOK.md). Any other
+      # advisory, including unmaintained or unsound warnings, fails the build.
+      # cargo-audit is pinned so a new release cannot change the gate silently.
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit --version 0.21.2
+
+      - name: Audit reconciler dependencies (Rust)
+        working-directory: reconciler
+        run: cargo audit --deny warnings
 
       # A high-severity finding fails the build; moderate findings are
       # visible in the log without blocking every push on them.

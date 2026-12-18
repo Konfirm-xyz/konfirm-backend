@@ -132,8 +132,8 @@ mod test {
     use super::*;
 
     // Against the real, live compliance contract on testnet, not a mock —
-    // same "no #[ignore], real network, real assertions" convention
-    // horizon.rs's xlm_usdc_rate test already established in this crate.
+    // #[ignore]d so CI's blocking offline test step never touches the
+    // network; it runs in the non-blocking `cargo test -- --ignored` step.
     // The blocked-address branch (ScVal::Bool(false)) was verified
     // manually against a throwaway address blocked and then cleared via
     // the deployer identity — not committed here as an automated test,
@@ -143,6 +143,7 @@ mod test {
     // run_check's match arm), so proving it decodes a real ScVal::Bool
     // correctly for one value is what actually matters here.
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn is_allowed_returns_true_for_a_known_unblocked_address_on_live_testnet() {
         let allowed = is_allowed_on_chain(&simulation_source()).await;
         assert!(allowed, "the facilitator's own address should never be blocked");
