@@ -33,8 +33,25 @@ export function checksumOf(sql: string): string {
   return createHash('sha256').update(sql, 'utf8').digest('hex');
 }
 
-async function ensureTrackingTable(): Promise<void> {
-  await pool.query(`
+// Old → new names for migrations renumbered to clear a duplicate prefix. The
+// file content is unchanged, so a renamed row's recorded checksum still matches.
+const RENAMES_FILE = join(__dirname, 'migration-renames.json');
+
+export function loadMigrationRenames(file: string = RENAMES_FILE): Record<string, string> {
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {};
+}
+
+// Re-keys tracking rows written under an old name, so an already-applied
+// migration isn't seen as pending. Idempotent: once renamed, the old name no
+// longer matches any row.
+async function applyMigrationRenames(db: Pool, renames: Record<string, string>): Promise<void> {
+  for (const [oldName, newName] of Object.entries(renames)) {
+    await db.query('UPDATE schema_migrations SET name = $2 WHERE name = $1', [oldName, newName]);
+  }
+}
+
+async function ensureTrackingTable(db: Pool = pool, renames: Record<string, string> = loadMigrationRenames()): Promise<void> {
+  await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       name TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -42,25 +59,26 @@ async function ensureTrackingTable(): Promise<void> {
   `);
   // Existing installs predate the checksum column; add it in place. Rows
   // applied before this change have NULL and are backfilled on the next `up`.
-  await pool.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
+  await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
+  await applyMigrationRenames(db, renames);
 }
 
 // Fails loudly, before applying anything, when an already-applied migration
 // file no longer matches the checksum recorded when it ran. NULL checksums
 // (rows from before checksums existed) are backfilled rather than rejected.
-async function verifyAppliedChecksums(): Promise<void> {
-  const { rows } = await pool.query('SELECT name, checksum FROM schema_migrations');
+async function verifyAppliedChecksums(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
+  const { rows } = await db.query('SELECT name, checksum FROM schema_migrations');
   const mismatches: string[] = [];
 
   for (const { name, checksum } of rows as { name: string; checksum: string | null }[]) {
-    const file = join(MIGRATIONS_DIR, `${name}.up.sql`);
+    const file = join(migrationsDir, `${name}.up.sql`);
     if (!existsSync(file)) {
       mismatches.push(`${name}: applied but ${name}.up.sql is missing`);
       continue;
     }
     const actual = checksumOf(readFileSync(file, 'utf8'));
     if (checksum === null) {
-      await pool.query('UPDATE schema_migrations SET checksum = $2 WHERE name = $1', [name, actual]);
+      await db.query('UPDATE schema_migrations SET checksum = $2 WHERE name = $1', [name, actual]);
     } else if (checksum !== actual) {
       mismatches.push(`${name}: recorded ${checksum}, file is now ${actual}`);
     }
@@ -165,13 +183,13 @@ export async function applyMigrationSql(db: Pool, sql: string, trackingQuery: st
   }
 }
 
-async function up(): Promise<void> {
-  assertDownMigrationsExist();
-  await ensureTrackingTable();
-  await verifyAppliedChecksums();
-  const { rows } = await pool.query('SELECT name FROM schema_migrations');
+async function up(db: Pool = pool, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
+  assertDownMigrationsExist(migrationsDir);
+  await ensureTrackingTable(db);
+  await verifyAppliedChecksums(db, migrationsDir);
+  const { rows } = await db.query('SELECT name FROM schema_migrations');
   const applied = new Set(rows.map((r) => r.name as string));
-  const pending = pendingUpFilesFrom(MIGRATIONS_DIR, applied);
+  const pending = pendingUpFilesFrom(migrationsDir, applied);
 
   if (pending.length === 0) {
     console.log('up to date — nothing to apply.');
@@ -181,8 +199,8 @@ async function up(): Promise<void> {
   for (const file of pending) {
     const name = file.replace(/\.up\.sql$/, '');
     console.log(`applying ${name}...`);
-    const sql = readFileSync(join(MIGRATIONS_DIR, file), 'utf8');
-    await applyMigrationSql(pool, sql, 'INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [name, checksumOf(sql)]);
+    const sql = readFileSync(join(migrationsDir, file), 'utf8');
+    await applyMigrationSql(db, sql, 'INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [name, checksumOf(sql)]);
   }
   console.log(`applied ${pending.length} migration(s).`);
 }
@@ -240,5 +258,5 @@ if (require.main === module) {
 }
 
 // Exported for the checksum regression test, which drives `up` against a
-// throwaway migrations directory.
-export { up as runUp, verifyAppliedChecksums };
+// throwaway migrations directory and its own database/schema.
+export { up, verifyAppliedChecksums, ensureTrackingTable };
