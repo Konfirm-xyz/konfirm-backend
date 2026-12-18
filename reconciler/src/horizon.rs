@@ -376,6 +376,43 @@ mod test {
     // transaction-level attributes, not operation-level). This confirms that
     // shape parses correctly, since session routing moved from muxed
     // destination addresses to plain destination + MEMO_ID.
+    // A real-shaped path_payment_strict_receive record: the payer sent XLM,
+    // the merchant received exactly 10 USDC. `amount`/`asset_*`/`to` are the
+    // destination leg; `source_*` describe what the payer spent.
+    #[test]
+    fn path_payment_strict_receive_decodes_with_destination_leg() {
+        let body = r#"{"_embedded":{"records":[
+            {
+                "id":"2",
+                "paging_token":"2",
+                "type":"path_payment_strict_receive",
+                "transaction_hash":"def456",
+                "source_asset_type":"native",
+                "source_amount":"123.4567890",
+                "source_max":"125.0000000",
+                "asset_type":"credit_alphanum4",
+                "asset_code":"USDC",
+                "asset_issuer":"GISSUER",
+                "from":"GSENDER",
+                "to":"GRECIPIENT",
+                "amount":"10.0000000",
+                "path":[],
+                "transaction": {
+                    "memo": "42",
+                    "memo_type": "id"
+                }
+            }
+        ]}}"#;
+        let parsed: PaymentsResponse = serde_json::from_str(body).unwrap();
+        let op = &parsed.embedded.records[0];
+        assert_eq!(op.op_type, "path_payment_strict_receive");
+        assert_eq!(op.to.as_deref(), Some("GRECIPIENT"));
+        assert_eq!(op.amount.as_deref(), Some("10.0000000"));
+        assert_eq!(op.asset_type.as_deref(), Some("credit_alphanum4"));
+        assert_eq!(op.asset_code.as_deref(), Some("USDC"));
+        assert_eq!(op.transaction.as_ref().unwrap().memo.as_deref(), Some("42"));
+    }
+
     #[test]
     fn payment_op_with_embedded_transaction_memo_decodes_correctly() {
         let body = r#"{"_embedded":{"records":[
