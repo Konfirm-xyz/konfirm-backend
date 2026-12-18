@@ -493,7 +493,8 @@ documented above.
 ## Compliance
 
 Every payment is screened against the same deployed Soroban contract (`is_allowed`, contract id
-`CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY`) — the API (`payments.service.ts`,
+set by `COMPLIANCE_CONTRACT_ID` for the environment, defaulting to the testnet preset in
+`src/common/stellar-network.ts`) — the API (`payments.service.ts`,
 `x402.service.ts`) calls it directly over Soroban RPC via `src/common/onchain-compliance.ts`
 (`@stellar/stellar-sdk/contract`'s `Client`, simulate-only — `is_allowed` never mutates state, so no
 signing or submission is needed); the reconciler's `compliance.rs` does the same over RPC now too, via
