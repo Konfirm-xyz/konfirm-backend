@@ -21,12 +21,18 @@ function fakePool(applied: string[] = []): Pool {
 
   const query = jest.fn((sql: string, params?: unknown[]) => {
     if (sql.startsWith('CREATE TABLE')) return Promise.resolve({ rows: [] });
-    if (sql.startsWith('SELECT name FROM schema_migrations')) return Promise.resolve({ rows: [...rows].map((name) => ({ name })) });
+    if (sql.startsWith('ALTER TABLE')) return Promise.resolve({ rows: [] });
+    // Applied rows predate checksums here, so verifyAppliedChecksums backfills them.
+    if (sql.startsWith('SELECT name, checksum FROM schema_migrations')) {
+      return Promise.resolve({ rows: [...rows].map((name) => ({ name, checksum: null })) });
+    }
     if (sql.startsWith('SELECT name FROM schema_migrations ORDER BY')) {
+      // Most recently applied first, matching ORDER BY applied_at DESC, name DESC.
       const limit = Number((params as number[])[0]);
-      const toRevert = [...rows].slice(-limit);
+      const toRevert = [...rows].reverse().slice(0, limit);
       return Promise.resolve({ rows: toRevert.map((name) => ({ name })) });
     }
+    if (sql.startsWith('SELECT name FROM schema_migrations')) return Promise.resolve({ rows: [...rows].map((name) => ({ name })) });
     if (sql.startsWith('INSERT INTO schema_migrations')) {
       rows.add((params as string[])[0]);
       return Promise.resolve({ rows: [] });
@@ -39,8 +45,10 @@ function fakePool(applied: string[] = []): Pool {
     return Promise.resolve({ rows: [] });
   });
 
+  // The transactional path runs the migration and its tracking row on a pool
+  // client, so the client must answer the same queries as the pool.
   const client = {
-    query: jest.fn().mockResolvedValue({ rows: [] }),
+    query,
     release: jest.fn(),
   };
 
@@ -135,7 +143,8 @@ describe('down()', () => {
     writeUpOnly('001_no_down');
     const pool = fakePool(['001_no_down']);
 
-    await expect(down(1, pool, tmpDir)).rejects.toThrow('no down-migration found');
+    // down() checks every .up.sql for a pair before reverting anything.
+    await expect(down(1, pool, tmpDir)).rejects.toThrow('missing down-migration(s) for: 001_no_down');
   });
 
   it('does nothing when nothing has been applied', async () => {

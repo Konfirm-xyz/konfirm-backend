@@ -1,3 +1,4 @@
+use crate::horizon::PaymentOp;
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
@@ -428,6 +429,36 @@ impl Store {
         Ok(())
     }
 
+    /// Records an op the reconciler gave up on after repeated failures
+    /// (db/migrations/028_reconciler_skipped_ops.up.sql). The caller advances
+    /// the cursor past it only after this insert succeeds, so a failed insert
+    /// leaves the op to be retried rather than silently dropped.
+    pub async fn record_skipped_op(
+        &self,
+        merchant_id: Uuid,
+        op: &PaymentOp,
+        failure_count: u32,
+        last_error: &str,
+    ) -> Result<()> {
+        let cursor_key = format!("cursor:{merchant_id}");
+        let raw_operation = serde_json::to_string(op).context("failed to serialize skipped op")?;
+        sqlx::query(
+            "INSERT INTO reconciler_skipped_ops
+                (merchant_id, cursor_key, paging_token, operation_id, failure_count, last_error, raw_operation)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)",
+        )
+        .bind(merchant_id.to_string())
+        .bind(&cursor_key)
+        .bind(&op.paging_token)
+        .bind(&op.id)
+        .bind(failure_count as i32)
+        .bind(last_error)
+        .bind(&raw_operation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// One-time migration helper, not a schema migration: carries the old
     /// single global `'cursor'` row forward as *one specific* merchant's
     /// starting point, the one that was actually being watched under the
@@ -693,5 +724,54 @@ mod db_tests {
 
         sqlx::query("DELETE FROM payments WHERE merchant_id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
         sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+    }
+
+    // A skipped op must land in the review table with its cursor key, failure
+    // count, error, and raw Horizon payload, so an operator can inspect it.
+    #[tokio::test]
+    #[ignore]
+    async fn record_skipped_op_inserts_a_review_row() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres:///konfirm_test".to_string());
+        let store = Store::connect(&url).await.unwrap();
+        let merchant_id = Uuid::new_v4();
+        let op = PaymentOp {
+            id: "skip-op-1".to_string(),
+            paging_token: format!("skip-paging-{}", Uuid::new_v4()),
+            op_type: "payment".to_string(),
+            transaction_hash: "skip-tx".to_string(),
+            asset_type: Some("native".to_string()),
+            asset_code: None,
+            asset_issuer: None,
+            from: None,
+            to: None,
+            amount: Some("not-a-decimal".to_string()),
+            to_muxed: None,
+            to_muxed_id: None,
+            transaction: None,
+        };
+
+        store.record_skipped_op(merchant_id, &op, 5, "horizon returned a non-decimal XLM amount").await.unwrap();
+
+        let row: (String, String, String, Option<String>, i32, String, String) = sqlx::query_as(
+            "SELECT merchant_id, cursor_key, paging_token, operation_id, failure_count, last_error, raw_operation->>'amount'
+             FROM reconciler_skipped_ops WHERE merchant_id = $1",
+        )
+        .bind(merchant_id.to_string())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, merchant_id.to_string());
+        assert_eq!(row.1, format!("cursor:{merchant_id}"));
+        assert_eq!(row.2, op.paging_token);
+        assert_eq!(row.3.as_deref(), Some("skip-op-1"));
+        assert_eq!(row.4, 5);
+        assert_eq!(row.5, "horizon returned a non-decimal XLM amount");
+        assert_eq!(row.6, "not-a-decimal");
+
+        sqlx::query("DELETE FROM reconciler_skipped_ops WHERE merchant_id = $1")
+            .bind(merchant_id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
     }
 }
