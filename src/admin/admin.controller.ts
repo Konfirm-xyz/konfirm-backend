@@ -255,11 +255,16 @@ export class AdminController {
     @Body(new ZodValidationPipe(setMerchantFeeBpsSchema)) body: z.infer<typeof setMerchantFeeBpsSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    const merchant = await this.merchants.setFeeBps(id, body.fee_bps);
-    await this.actions.log(req.admin.id, 'merchant.fee-bps', 'merchant', id, {
-      fee_bps: body.fee_bps,
-      reason: body.reason,
-    });
+    const merchant = await this.merchants.setFeeBps(id, body.fee_bps, (client) =>
+      this.actions.log(
+        req.admin.id,
+        'merchant.fee-bps',
+        'merchant',
+        id,
+        { fee_bps: body.fee_bps, reason: body.reason },
+        client,
+      ),
+    );
     return merchant;
   }
 
@@ -369,12 +374,16 @@ export class AdminController {
     @Body(new ZodValidationPipe(setPaymentStatusSchema)) body: z.infer<typeof setPaymentStatusSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    const { payment, previous } = await this.payments.setStatus(id, body.status);
-    await this.actions.log(req.admin.id, `payment.set-status.${body.status}`, 'payment', id, {
-      previous,
-      new: body.status,
-      reason: body.reason,
-    });
+    const { payment } = await this.payments.setStatus(id, body.status, (client, { previous }) =>
+      this.actions.log(
+        req.admin.id,
+        `payment.set-status.${body.status}`,
+        'payment',
+        id,
+        { previous, new: body.status, reason: body.reason },
+        client,
+      ),
+    );
     return payment;
   }
 
@@ -448,11 +457,16 @@ export class AdminController {
     @Body(new ZodValidationPipe(blockAddressSchema)) body: z.infer<typeof blockAddressSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    const blocked = await this.compliance.block(body.stellar_address, req.admin.id, body.reason);
-    await this.actions.log(req.admin.id, 'compliance.block-address', 'stellar_address', body.stellar_address, {
-      reason: body.reason,
-    });
-    return blocked;
+    return this.compliance.block(body.stellar_address, req.admin.id, body.reason, (client) =>
+      this.actions.log(
+        req.admin.id,
+        'compliance.block-address',
+        'stellar_address',
+        body.stellar_address,
+        { reason: body.reason },
+        client,
+      ),
+    );
   }
 
   @Delete('compliance/blocked-addresses/:id')
@@ -465,11 +479,16 @@ export class AdminController {
   @ApiResponse({ status: 200, description: 'Returns { ok: true }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async unblockAddress(@Param('id') id: string, @Req() req: AuthedAdminRequest) {
-    const removed = await this.compliance.unblock(id);
-    await this.actions.log(req.admin.id, 'compliance.unblock-address', 'blocked_address', id, {
-      stellar_address: removed.stellar_address,
-      originalReason: removed.reason,
-    });
+    await this.compliance.unblock(id, (client, removed) =>
+      this.actions.log(
+        req.admin.id,
+        'compliance.unblock-address',
+        'blocked_address',
+        id,
+        { stellar_address: removed.stellar_address, originalReason: removed.reason },
+        client,
+      ),
+    );
     return { ok: true };
   }
 
@@ -502,12 +521,16 @@ export class AdminController {
     @Body(new ZodValidationPipe(rewindCursorSchema)) body: z.infer<typeof rewindCursorSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    const result = await this.reconciler.rewind(body.cursor);
-    await this.actions.log(req.admin.id, 'reconciler.rewind', 'reconciler_cursor', 'cursor', {
-      previous: result.previous,
-      new: body.cursor,
-    });
-    return result;
+    return this.reconciler.rewind(body.cursor, (client, result) =>
+      this.actions.log(
+        req.admin.id,
+        'reconciler.rewind',
+        'reconciler_cursor',
+        'cursor',
+        { previous: result.previous, new: body.cursor },
+        client,
+      ),
+    );
   }
 
   // --- Withdrawal attempts ---
@@ -763,8 +786,9 @@ export class AdminController {
   @ApiResponse({ status: 200, description: 'Returns { ok: true }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async resumeFacilitator(@Req() req: AuthedAdminRequest) {
-    const cleared = await this.facilitatorSpendGuard.resume();
-    await this.actions.log(req.admin.id, 'facilitator.resume', 'facilitator', 'spend-guard', cleared);
+    await this.facilitatorSpendGuard.resume((client, cleared) =>
+      this.actions.log(req.admin.id, 'facilitator.resume', 'facilitator', 'spend-guard', cleared, client),
+    );
     return { ok: true };
   }
 
@@ -782,10 +806,9 @@ export class AdminController {
     @Body(new ZodValidationPipe(setFacilitatorCapSchema)) body: z.infer<typeof setFacilitatorCapSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    await this.facilitatorSpendGuard.setDailyCap(body.capUsdc);
-    await this.actions.log(req.admin.id, 'facilitator.set_cap', 'facilitator', 'spend-guard', {
-      capUsdc: body.capUsdc,
-    });
+    await this.facilitatorSpendGuard.setDailyCap(body.capUsdc, (client) =>
+      this.actions.log(req.admin.id, 'facilitator.set_cap', 'facilitator', 'spend-guard', { capUsdc: body.capUsdc }, client),
+    );
     return { ok: true, capUsdc: body.capUsdc };
   }
 

@@ -1,6 +1,15 @@
 import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import type { PoolClient } from 'pg';
 import { pool } from '../db/pool';
+import type { AuditHook } from '../admin/admin-actions.service';
+
+type ResumeResult = {
+  haltedAt: string | null;
+  haltReason: string | null;
+  capUsdc: number;
+  capConfigError: string | null;
+  spentTodayUsdc: number;
+};
 
 const HALT_KEY = 'halted_at';
 const HALT_REASON_KEY = 'halt_reason';
@@ -172,12 +181,25 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
 
   /** Persists a DB-backed daily cap override so the cap can be tuned from
    * the admin UI without an env-var change and redeploy. */
-  async setDailyCap(capUsdc: number): Promise<void> {
-    await pool.query(
-      `INSERT INTO facilitator_state (key, value) VALUES ($1, $2)
-       ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
-      [CAP_OVERRIDE_KEY, String(capUsdc)],
-    );
+  // `audit` runs in the same transaction as the write so the admin audit row
+  // and the cap change commit or roll back together (#529).
+  async setDailyCap(capUsdc: number, audit?: AuditHook<{ capUsdc: number }>): Promise<void> {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      await client.query(
+        `INSERT INTO facilitator_state (key, value) VALUES ($1, $2)
+         ON CONFLICT (key) DO UPDATE SET value = $2, updated_at = NOW()`,
+        [CAP_OVERRIDE_KEY, String(capUsdc)],
+      );
+      if (audit) await audit(client, { capUsdc });
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async status(): Promise<{
@@ -209,17 +231,13 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
 
   /** Explicit admin action only -- see the module comment for why this
    * never clears itself. */
-  async resume(): Promise<{
-    haltedAt: string | null;
-    haltReason: string | null;
-    capUsdc: number;
-    capConfigError: string | null;
-    spentTodayUsdc: number;
-  }> {
+  async resume(audit?: AuditHook<ResumeResult>): Promise<ResumeResult> {
     // Clears the halt flag only -- the day's spend log is deliberately left
     // intact, so resuming after a breach does not hand back a fresh cap.
     // RETURNING captures exactly what this DELETE cleared, so the caller can
     // put it in the audit log -- otherwise the halt reason is gone for good.
+    // `audit` runs inside this same transaction so the audit row commits or
+    // rolls back with the resume (#529).
     const client = await pool.connect();
     let transactionOpen = false;
     try {
@@ -236,18 +254,19 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
         `SELECT COALESCE(SUM(amount_usdc), 0) AS total FROM facilitator_spend_log WHERE created_at >= date_trunc('day', NOW())`,
       );
 
-      await client.query('COMMIT');
-      transactionOpen = false;
-
       const byKey = new Map(cleared.rows.map((r) => [r.key, r.value]));
       const cap = resolveDailyCapConfig(capOverride.rows[0]?.value);
-      return {
+      const result: ResumeResult = {
         haltedAt: byKey.get(HALT_KEY) ?? null,
         haltReason: byKey.get(HALT_REASON_KEY) ?? null,
         capUsdc: cap.capUsdc,
         capConfigError: cap.configError,
         spentTodayUsdc: Number(spend.rows[0].total),
       };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      transactionOpen = false;
+      return result;
     } catch (err) {
       if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
       throw err;

@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { pool } from '../db/pool';
+import type { AuditHook } from './admin-actions.service';
 
 // docs/RUNBOOK.md §4's most important rule, now enforced in code instead of
 // left as tribal knowledge: "never manually set-cursor forward past
@@ -24,15 +25,29 @@ export class AdminReconcilerService {
     return rows[0] ?? { value: null, updated_at: null };
   }
 
-  async rewind(target: string) {
-    const { rows } = await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`);
-    const current = rows[0]?.value ?? 'now';
-    assertNotForward(current, target);
+  // The audit hook runs in the same transaction as the cursor update so the
+  // audit row and the rewind commit or roll back together (#529).
+  async rewind(target: string, audit?: AuditHook<{ previous: string; value: string; updated_at: Date }>) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`);
+      const current = rows[0]?.value ?? 'now';
+      assertNotForward(current, target);
 
-    const { rows: updated } = await pool.query(
-      `UPDATE reconciler_state SET value = $1, updated_at = NOW() WHERE key = 'cursor' RETURNING value, updated_at`,
-      [target],
-    );
-    return { previous: current, ...updated[0] };
+      const { rows: updated } = await client.query(
+        `UPDATE reconciler_state SET value = $1, updated_at = NOW() WHERE key = 'cursor' RETURNING value, updated_at`,
+        [target],
+      );
+      const result = { previous: current, ...updated[0] };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
