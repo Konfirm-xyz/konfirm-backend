@@ -24,6 +24,7 @@ export class WebhookDeliverySweeperService {
       ]);
       if (!rows[0].locked) return;
       try {
+        await this.webhooks.enqueuePendingPaymentEvents();
         await this.webhooks.deliverDue();
       } finally {
         await client.query('SELECT pg_advisory_unlock($1)', [WEBHOOK_LOCK_KEY]);

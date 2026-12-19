@@ -1,12 +1,16 @@
 import { Inject, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail, paymentHeldMail } from '../mail/mailer';
+import { WebhooksService } from '../webhooks/webhooks.service';
 
 @Injectable()
 export class AdminPaymentsService {
   private readonly logger = new Logger(AdminPaymentsService.name);
 
-  constructor(@Inject(MAILER) private readonly mailer: Mailer) {}
+  constructor(
+    @Inject(MAILER) private readonly mailer: Mailer,
+    private readonly webhooks: WebhooksService,
+  ) {}
 
   async list(status?: string, limit = 50, offset = 0) {
     const params: unknown[] = [];
@@ -73,6 +77,13 @@ export class AdminPaymentsService {
       }
 
       await client.query('COMMIT');
+      if (status !== previous) {
+        await this.webhooks.enqueuePaymentEvent(id, status);
+        await pool.query(
+          `UPDATE payments SET webhook_enqueued_status = $2 WHERE id = $1 AND status = $2`,
+          [id, status],
+        );
+      }
       return { payment, previous: previous as string };
     } catch (err) {
       await client.query('ROLLBACK');
