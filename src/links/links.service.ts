@@ -50,8 +50,9 @@ export class LinksService {
   // default 50) and offset for page-based access so merchants with more
   // than 100 links can retrieve all of them (issue #366).
   async listForMerchant(merchantId: string, limit = 50, offset = 0) {
-    const safeLimit = Math.min(Math.max(1, limit), 500);
-    const safeOffset = Math.max(0, offset);
+    const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(1, Math.trunc(limit)), 500) : 50;
+    const safeOffset =
+      Number.isFinite(offset) && Number.isSafeInteger(Math.trunc(offset)) ? Math.max(0, Math.trunc(offset)) : 0;
     const { rows } = await pool.query(
       `SELECT l.id, l.amount_usdc, l.currency, l.description, l.reusable, l.max_uses,
               l.expires_at, l.active, l.created_at,

@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { PoolClient } from 'pg';
 import { pool } from '../db/pool';
 
 // Merchant-configurable webhooks (issue #248).
@@ -74,23 +75,67 @@ export class WebhooksService {
     input: { url: string; secret?: string; enabled?: boolean },
   ): Promise<WebhookConfig & { secret: string }> {
     const secret = input.secret ?? randomBytes(32).toString('hex');
-    const { rows } = await pool.query<WebhookConfig & { secret: string }>(
-      `INSERT INTO merchant_webhooks (merchant_id, url, secret, enabled)
-       VALUES ($1, $2, $3, COALESCE($4, TRUE))
-       ON CONFLICT (merchant_id) DO UPDATE
-         SET url = EXCLUDED.url,
-             secret = EXCLUDED.secret,
-             enabled = EXCLUDED.enabled,
-             updated_at = NOW()
-       RETURNING id, merchant_id, url, secret, enabled, created_at, updated_at`,
-      [merchantId, input.url, secret, input.enabled ?? null],
-    );
-    return rows[0];
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existingRes = await client.query<{ url: string; enabled: boolean }>(
+        'SELECT url, enabled FROM merchant_webhooks WHERE merchant_id = $1 FOR UPDATE',
+        [merchantId],
+      );
+      const existing = existingRes.rows[0];
+
+      const { rows } = await client.query<WebhookConfig & { secret: string }>(
+        `INSERT INTO merchant_webhooks (merchant_id, url, secret, enabled)
+         VALUES ($1, $2, $3, COALESCE($4, TRUE))
+         ON CONFLICT (merchant_id) DO UPDATE
+           SET url = EXCLUDED.url,
+               secret = EXCLUDED.secret,
+               enabled = EXCLUDED.enabled,
+               updated_at = NOW()
+         RETURNING id, merchant_id, url, secret, enabled, created_at, updated_at`,
+        [merchantId, input.url, secret, input.enabled ?? null],
+      );
+      const row = rows[0];
+
+      if (!row.enabled || (existing && existing.url !== row.url)) {
+        await this.failPendingDeliveries(client, merchantId);
+      }
+
+      await client.query('COMMIT');
+      return row;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 
   async remove(merchantId: string): Promise<void> {
-    const { rowCount } = await pool.query('DELETE FROM merchant_webhooks WHERE merchant_id = $1', [merchantId]);
-    if (!rowCount) throw new NotFoundException('no webhook configured');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rowCount } = await client.query('DELETE FROM merchant_webhooks WHERE merchant_id = $1', [merchantId]);
+      if (!rowCount) {
+        throw new NotFoundException('no webhook configured');
+      }
+      await this.failPendingDeliveries(client, merchantId);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async failPendingDeliveries(client: PoolClient, merchantId: string): Promise<void> {
+    await client.query(
+      `UPDATE webhook_deliveries
+       SET status = 'failed', last_error = 'endpoint disabled'
+       WHERE merchant_id = $1 AND status = 'pending'`,
+      [merchantId],
+    );
   }
 
   // --- Events ---

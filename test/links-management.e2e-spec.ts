@@ -81,6 +81,32 @@ describe('links management: mine + deactivate (e2e)', () => {
     expect(other.body).toEqual([]);
   });
 
+  it('falls back to defaults on non-numeric or negative limit/offset instead of 500', async () => {
+    const badLimit = await request(app.getHttpServer())
+      .get('/links/mine?limit=abc')
+      .set('Cookie', cookieA)
+      .expect(200);
+    expect(Array.isArray(badLimit.body)).toBe(true);
+
+    const badOffset = await request(app.getHttpServer())
+      .get('/links/mine?offset=xyz')
+      .set('Cookie', cookieA)
+      .expect(200);
+    expect(Array.isArray(badOffset.body)).toBe(true);
+
+    const negOffset = await request(app.getHttpServer())
+      .get('/links/mine?offset=-5')
+      .set('Cookie', cookieA)
+      .expect(200);
+    expect(Array.isArray(negOffset.body)).toBe(true);
+
+    const valid = await request(app.getHttpServer())
+      .get('/links/mine?limit=1&offset=0')
+      .set('Cookie', cookieA)
+      .expect(200);
+    expect(valid.body.length).toBeLessThanOrEqual(1);
+  });
+
   it("404s deactivating another merchant's link rather than confirming it exists", async () => {
     await request(app.getHttpServer()).post(`/links/${linkA}/deactivate`).set('Cookie', cookieB).expect(404);
 
