@@ -1,4 +1,4 @@
-import { Keypair, TransactionBuilder, Networks, Operation, Account } from '@stellar/stellar-sdk';
+import { Keypair, TransactionBuilder, Networks, Operation, Account, FeeBumpTransaction } from '@stellar/stellar-sdk';
 
 // Only the KMS *client boundary* is mocked -- the public key and signature
 // fed through it are produced by a real, locally-generated Ed25519
@@ -67,6 +67,38 @@ describe('createKmsEd25519Signer', () => {
     // with a populated signatures array is itself the correctness check.
     const rebuilt = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
     expect(rebuilt.signatures.length).toBe(1);
+  });
+
+  it('signs a fee-bump envelope and attaches a valid signature for the derived address (#464)', async () => {
+    const keypair = Keypair.random();
+    mockKmsFor(keypair);
+    const signer = await createKmsEd25519Signer('test-key-id');
+
+    const innerAccount = new Account(signer.address, '0');
+    const innerTx = new TransactionBuilder(innerAccount, { fee: '100', networkPassphrase: NETWORK_PASSPHRASE })
+      .addOperation(Operation.bumpSequence({ bumpTo: '1' }))
+      .setTimeout(30)
+      .build();
+    innerTx.sign(keypair);
+
+    const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+      keypair,
+      '200',
+      innerTx,
+      NETWORK_PASSPHRASE,
+    );
+
+    const { signedTxXdr, error } = await signer.signTransaction(feeBump.toXDR(), {
+      networkPassphrase: NETWORK_PASSPHRASE,
+    });
+    expect(error).toBeUndefined();
+    expect(signedTxXdr).toBeDefined();
+
+    const rebuilt = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
+    expect(rebuilt).toBeInstanceOf(FeeBumpTransaction);
+    expect(rebuilt.signatures.length).toBe(1);
+    // addSignature() refuses a signature that doesn't verify for this hash/address,
+    // so a populated signatures array is the correctness check (as above).
   });
 
   it('fails closed with an error result, not a thrown exception, when networkPassphrase is missing', async () => {
