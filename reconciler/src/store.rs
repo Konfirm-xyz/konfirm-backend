@@ -462,17 +462,18 @@ impl Store {
         Ok(())
     }
 
-    /// Drives `watch-all`'s merchant-registry refresh loop. Mirrors
-    /// `payments.service.ts`'s own `status = 'active'` gate: a merchant
-    /// that isn't active can't receive a new payment through the normal
-    /// checkout flow anyway, so there's nothing useful to watch for it.
+    /// Drives `watch-all`'s merchant-registry refresh loop. Must accept the
+    /// same merchant statuses as `assertLinkPayable` (src/common/payable-link.ts):
+    /// a 'pending' (not yet email-verified) merchant can take checkout
+    /// payments, so it has to be watched too — only 'suspended' is excluded.
+    /// Also mirrored by reconciler-watchdog.service.ts's active-merchant count.
     /// Filters out a NULL `stellar_base_address` (a merchant who hasn't
     /// finished onboarding yet) rather than letting it reach Horizon as an
     /// empty-string account id.
     pub async fn find_active_merchants(&self) -> Result<Vec<(Uuid, String)>> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT id, stellar_base_address FROM merchants
-             WHERE status = 'active' AND stellar_base_address IS NOT NULL",
+             WHERE status IN ('pending', 'active') AND stellar_base_address IS NOT NULL",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -693,5 +694,39 @@ mod db_tests {
 
         sqlx::query("DELETE FROM payments WHERE merchant_id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
         sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+    }
+
+    // Checkout accepts payments for 'pending' (unverified) merchants, so the
+    // reconciler must watch them; only 'suspended' merchants are excluded.
+    #[tokio::test]
+    #[ignore]
+    async fn pending_merchants_are_watched_and_suspended_ones_are_not() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres:///konfirm_test".to_string());
+        let store = Store::connect(&url).await.unwrap();
+        let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
+        // Inserted with the schema default status, 'pending'.
+        let pending = store
+            .upsert_merchant_by_stellar_address(address, &format!("pending-{}@example.com", Uuid::new_v4()), "Pending Test")
+            .await
+            .unwrap();
+        let suspended = store
+            .upsert_merchant_by_stellar_address(address, &format!("suspended-{}@example.com", Uuid::new_v4()), "Suspended Test")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE merchants SET status = 'suspended' WHERE id = $1")
+            .bind(suspended.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let watched: Vec<Uuid> = store.find_active_merchants().await.unwrap().into_iter().map(|(id, _)| id).collect();
+        assert!(watched.contains(&pending.id), "a pending merchant's payments must be watched");
+        assert!(!watched.contains(&suspended.id), "a suspended merchant must not be watched");
+
+        sqlx::query("DELETE FROM merchants WHERE id = ANY($1)")
+            .bind(vec![pending.id, suspended.id])
+            .execute(&store.pool)
+            .await
+            .unwrap();
     }
 }

@@ -30,7 +30,7 @@ export class ReconcilerWatchdogService {
     try {
       const { rows } = await pool.query(
         `SELECT
-           (SELECT COUNT(*)::int FROM merchants WHERE status = 'active' AND stellar_base_address IS NOT NULL) AS active_merchants,
+           (SELECT COUNT(*)::int FROM merchants WHERE status IN ('pending', 'active') AND stellar_base_address IS NOT NULL) AS active_merchants,
            (SELECT EXTRACT(EPOCH FROM (NOW() - MAX(updated_at))) / 60 FROM reconciler_state) AS age_minutes`,
       );
       const activeMerchants: number = rows[0].active_merchants;
