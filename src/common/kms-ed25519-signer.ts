@@ -1,5 +1,5 @@
 import { KMSClient, GetPublicKeyCommand, SignCommand } from '@aws-sdk/client-kms';
-import { StrKey, Transaction } from '@stellar/stellar-sdk';
+import { StrKey, TransactionBuilder } from '@stellar/stellar-sdk';
 import type { Ed25519Signer } from '@x402/stellar';
 
 // Written out explicitly rather than imported: @x402/stellar's own
@@ -64,7 +64,11 @@ export async function createKmsEd25519Signer(keyId: string): Promise<Ed25519Sign
       return { signedTxXdr: xdr, error: { message: 'networkPassphrase is required to sign' } };
     }
     try {
-      const tx = new Transaction(xdr, networkPassphrase);
+      // fromXDR handles both envelopeTypeTx/envelopeTypeTxV0 and
+      // envelopeTypeTxFeeBump, unlike the Transaction constructor which
+      // throws on fee-bump envelopes. Both Transaction and
+      // FeeBumpTransaction expose hash() and addSignature().
+      const tx = TransactionBuilder.fromXDR(xdr, networkPassphrase);
       const signature = await signWithKms(client, keyId, Buffer.from(tx.hash()));
       tx.addSignature(address, signature.toString('base64'));
       return { signedTxXdr: tx.toXDR(), signerAddress: address };

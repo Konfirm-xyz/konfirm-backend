@@ -146,9 +146,10 @@ export class PaymentAttestationSweeperService {
        WHERE p.status = 'paid' AND p.attested_at IS NULL
          AND p.attestation_failure_count < $2
          AND (p.attestation_next_attempt_at IS NULL OR p.attestation_next_attempt_at <= NOW())
+         AND (p.attestation_claimed_at IS NULL OR p.attestation_claimed_at < NOW() - $3::interval)
        ORDER BY p.created_at ASC
        LIMIT $1`,
-      [BATCH_SIZE, MAX_ATTESTATION_FAILURES],
+      [BATCH_SIZE, MAX_ATTESTATION_FAILURES, CLAIM_STALE_AFTER],
     );
 
     for (const row of rows) {
@@ -191,81 +192,43 @@ export class PaymentAttestationSweeperService {
           txHash: row.tx_hash,
         });
 
-        if (!result.success) {
-          this.logger.warn(`attestation failed for payment ${row.id}: ${result.errorReason}`);
-          await this.recordFailure(row, result.errorReason);
-          continue;
-        }
-
         await pool.query(
-          `UPDATE payments SET onchain_payment_id = $2, attested_at = NOW(), attestation_claimed_at = NULL
-           WHERE id = $1 AND attested_at IS NULL`,
+          `UPDATE payments
+           SET attested_at = NOW(), onchain_payment_id = $2, attestation_last_error = NULL
+           WHERE id = $1`,
           [row.id, result.onchainPaymentId],
         );
 
-        // The payment is now attested on-chain, i.e. confirmed as 'paid'.
-        // Best-effort, same shape as the referral-earned mail: a mail failure
-        // is logged and swallowed so it never retries or unwinds the
-        // already-committed attestation.
-        await this.notifyConfirmed(row.id);
+        try {
+          await this.mailer.send(paymentConfirmedMail(row));
+        } catch (mailErr) {
+          this.logger.error(`confirmation mail failed for payment ${row.id}: ${mailErr}`);
+        }
       } catch (err) {
-        // One row's failure -- attestation or the write-back after it --
-        // must never abort the rest of the batch. Recorded and backed off
-        // like any other failure so it can't starve the rest of the backlog.
-        this.logger.error(`attestation errored for payment ${row.id}: ${err}`);
-        await this.recordFailure(row, String(err));
+        await this.recordFailure(row, err instanceof Error ? err.message : String(err));
       }
     }
   }
 
-  // `previousFailures` comes from the row read at the start of this sweep;
-  // sweeps never overlap (advisory lock), so nothing else can have changed
-  // it in between. Past MAX_ATTESTATION_FAILURES the row drops out of the
-  // sweep's WHERE clause entirely (dead-lettered) and is only visible to a
-  // human via the stuck-attestation admin notification.
-  private async recordFailure(row: AttestationDueRow, errorReason: string | undefined): Promise<void> {
-    const failures = row.attestation_failure_count + 1;
-    const delayMs = attestationBackoffMs(failures);
-    try {
-      await pool.query(
-        `UPDATE payments
-         SET attestation_failure_count = $2, attestation_last_error = $3,
-             attestation_last_attempt_at = NOW(),
-             attestation_next_attempt_at = NOW() + ($4 * INTERVAL '1 millisecond')
-         WHERE id = $1 AND attested_at IS NULL`,
-        [row.id, failures, errorReason ?? null, delayMs],
-      );
-      if (failures >= MAX_ATTESTATION_FAILURES) {
-        this.logger.error(
-          `payment ${row.id} dead-lettered after ${failures} attestation failures: ${errorReason}`,
-        );
-      }
-    } catch (err) {
-      this.logger.error(`failed to record attestation failure for payment ${row.id}: ${err}`);
-    }
-  }
+  private async recordFailure(row: AttestationDueRow, error: string): Promise<void> {
+    const failureCount = row.attestation_failure_count + 1;
+    const backoffMs = attestationBackoffMs(failureCount);
+    const nextAttemptAt = new Date(Date.now() + backoffMs);
 
-  private async notifyConfirmed(paymentId: string): Promise<void> {
-    try {
-      const { rows } = await pool.query<{ email: string | null; amount_usdc: string; asset_code: string }>(
-        `SELECT m.email, p.amount_usdc, p.asset_code
-         FROM payments p
-         JOIN merchants m ON m.id = p.merchant_id
-         WHERE p.id = $1`,
-        [paymentId],
+    await pool.query(
+      `UPDATE payments
+       SET attestation_failure_count = $2,
+           attestation_last_error = $3,
+           attestation_next_attempt_at = $4,
+           attestation_claimed_at = NULL
+       WHERE id = $1`,
+      [row.id, failureCount, error, nextAttemptAt],
+    );
+
+    if (failureCount >= MAX_ATTESTATION_FAILURES) {
+      this.logger.error(
+        `payment ${row.id} reached MAX_ATTESTATION_FAILURES (${MAX_ATTESTATION_FAILURES}); dead-lettered: ${error}`,
       );
-      const row = rows[0];
-      if (!row?.email) return;
-      await this.mailer.send(
-        paymentConfirmedMail({
-          merchantEmail: row.email,
-          amount: row.amount_usdc,
-          currency: row.asset_code,
-          reference: paymentId,
-        }),
-      );
-    } catch (err) {
-      this.logger.error(`failed to send payment-confirmed email for payment ${paymentId}: ${err}`);
     }
   }
 }
