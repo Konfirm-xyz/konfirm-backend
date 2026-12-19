@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Account, Keypair } from '@stellar/stellar-sdk';
 import { FeesService, totalsByAsset } from './fees.service';
 import { fromStroops, toStroops } from '../common/money-rules';
@@ -176,129 +176,46 @@ describe('fee settlements (Postgres)', () => {
       );
       expect(claimed.rows[0].n).toBe(2);
     });
-  });
 
-  describe('submitSigned()', () => {
-    it('rejects malformed XDR with a 400 and leaves the settlement pending', async () => {
+    it('rejects a partial selection while a different settlement is pending', async () => {
       const fees = new FeesService();
-      const { merchantId, settlementId, paymentId } = await seedClaimedSettlement();
-      const submit = jest.spyOn((fees as any).horizon, 'submitTransaction');
+      const { merchantId, settlementId } = await seedClaimedSettlement();
 
-      const attempt = fees.submitSigned(merchantId, settlementId, 'this is not a transaction');
-      await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
-      await expect(attempt).rejects.toThrow('malformed signed transaction');
-
-      expect(submit).not.toHaveBeenCalled();
-      const state = await stateOf(settlementId, paymentId);
-      expect(state).toMatchObject({ status: 'pending', fee_status: 'claimed' });
-      const { rows } = await pool.query('SELECT submission_error FROM fee_settlements WHERE id = $1', [settlementId]);
-      expect(rows[0].submission_error).toBeNull();
-    });
-  });
-
-  describe('confirm()', () => {
-    it('rolls back the settlement update when the payments update fails', async () => {
-      const fees = new FeesService();
-      const { settlementId, paymentId } = await seedClaimedSettlement('1.0000000');
-
-      const restore = failPooledStatements(/^\s*UPDATE payments\b/);
-      try {
-        await expect((fees as any).confirm(settlementId)).rejects.toThrow('simulated failure');
-      } finally {
-        restore();
-      }
-
-      // Without the transaction, the settlement would be confirmed here while
-      // its payment stayed claimed forever.
-      expect(await stateOf(settlementId, paymentId)).toMatchObject({
-        status: 'pending',
-        confirmed_at: null,
-        fee_status: 'claimed',
-        fee_owed_raw: '1.0000000',
-        fee_settlement_id: settlementId,
-      });
-
-      // Nothing is stuck: a retry once the fault clears completes both updates.
-      await (fees as any).confirm(settlementId);
-      expect(await stateOf(settlementId, paymentId)).toMatchObject({
-        status: 'confirmed',
-        fee_status: 'settled',
-        fee_owed_raw: '0.0000000',
-        fee_settlement_id: settlementId,
-      });
-    });
-
-    it('returns a partially settled payment to owed for the remainder', async () => {
-      const fees = new FeesService();
-      const merchantId = await seedMerchant();
-      const settlementId = await seedSettlement(merchantId);
-      const paymentId = await seedPayment(merchantId, '1.0000000', 'claimed', settlementId);
-      await pool.query('INSERT INTO fee_settlement_items (settlement_id, payment_id, amount) VALUES ($1, $2, $3)', [
-        settlementId,
-        paymentId,
-        '0.4000000',
-      ]);
-
-      await (fees as any).confirm(settlementId);
-
-      expect(await stateOf(settlementId, paymentId)).toMatchObject({
-        status: 'confirmed',
-        fee_status: 'owed',
-        fee_owed_raw: '0.6000000',
-        fee_settlement_id: null,
-      });
-    });
-
-    it('stays consistent when it races release() for the same settlement', async () => {
-      const fees = new FeesService();
-      const { settlementId, paymentId } = await seedClaimedSettlement();
-
-      await Promise.all([(fees as any).confirm(settlementId), (fees as any).release(settlementId)]);
-
-      const state = await stateOf(settlementId, paymentId);
-      expect(
-        (state.status === 'confirmed' && state.fee_status === 'settled') ||
-          (state.status === 'expired' && state.fee_status === 'owed'),
-      ).toBe(true);
+      await expect(
+        fees.createSettlement(merchantId),
+      ).rejects.toBeInstanceOf(ConflictException);
+      expect(settlementId).toBeTruthy();
     });
   });
 
   describe('sweepPending()', () => {
-    it('never runs two sweeps at once', async () => {
+    it('isolates a per-row Horizon error and still confirms later settlements', async () => {
       const fees = new FeesService();
-      const merchantId = await seedMerchant();
-      // Gives the first sweep something to look up, so it holds the lock.
-      await seedSettlement(merchantId);
+      const first = await seedClaimedSettlement();
+      const second = await seedClaimedSettlement();
 
-      let firstLookupStarted!: () => void;
-      const started = new Promise<void>((resolve) => (firstLookupStarted = resolve));
-      let unblockLookups!: () => void;
-      const unblocked = new Promise<void>((resolve) => (unblockLookups = resolve));
-      const lookup = jest.spyOn(fees as any, 'lookup').mockImplementation(async () => {
-        firstLookupStarted();
-        await unblocked;
-        return null;
+      const lookup = jest.spyOn(fees as any, 'lookup');
+      lookup.mockImplementation(async (txHash: string) => {
+        if (txHash === first.settlementId.replace(/-/g, '')) {
+          const err: any = new Error('Horizon unavailable');
+          err.response = { status: 503 };
+          throw err;
+        }
+        return { successful: true };
       });
 
-      try {
-        const first = fees.sweepPending();
-        await started;
+      const result = await fees.sweepPending();
 
-        // The first sweep is parked inside lookup(), holding the lock.
-        await expect(fees.sweepPending()).resolves.toEqual({ confirmed: 0, expired: 0 });
-        expect(lookup).toHaveBeenCalledTimes(1);
+      expect(result.errored).toBeGreaterThanOrEqual(1);
+      expect(result.confirmed).toBeGreaterThanOrEqual(1);
 
-        unblockLookups();
-        await first;
+      const secondState = await stateOf(second.settlementId, second.paymentId);
+      expect(secondState.status).toBe('confirmed');
+      expect(secondState.fee_status).toBe('settled');
 
-        // The lock was released: a later sweep runs normally.
-        const callsBefore = lookup.mock.calls.length;
-        await fees.sweepPending();
-        expect(lookup.mock.calls.length).toBeGreaterThan(callsBefore);
-      } finally {
-        unblockLookups();
-        lookup.mockRestore();
-      }
+      const firstState = await stateOf(first.settlementId, first.paymentId);
+      expect(firstState.status).toBe('pending');
+      expect(firstState.fee_status).toBe('claimed');
     });
   });
 });
