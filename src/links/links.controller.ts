@@ -11,7 +11,7 @@ import { zodBody } from '../common/zod-to-openapi';
 // client-supplied field, which meant any caller who knew or guessed a UUID
 // could create a Link against someone else's account. It now comes only
 // from the authenticated session (req.merchant.id).
-const createLinkSchema = z.object({
+export const createLinkSchema = z.object({
   // A link with amount_usdc = "0" is unpayable: the Stellar SDK rejects
   // Operation.payment({ amount: "0" }), so payers would hit a generic 500.
   // Reject zero (and any non-positive value) at creation time with a 400.
@@ -30,10 +30,15 @@ const createLinkSchema = z.object({
   // Hard cap on the total number of confirmed payments accepted. Once
   // COUNT(payments WHERE link_id = this AND status = 'paid') reaches this
   // value the link is deactivated automatically. NULL means unlimited.
-  max_uses: z.number().int().positive().optional(),
+  // Bounded to Postgres INT4 max so an overflowing value returns 400 instead of 500.
+  max_uses: z.number().int().positive().max(2_147_483_647).optional(),
   // ISO 8601 datetime string; the link is rejected at checkout after this
   // instant. NULL means no expiry.
-  expires_at: z.string().datetime({ offset: true }).optional(),
+  expires_at: z
+    .string()
+    .datetime({ offset: true })
+    .refine((v) => new Date(v) > new Date(), 'expires_at must be in the future')
+    .optional(),
   // Client-supplied. A retry with the same key returns the original link
   // instead of creating a second one (scoped per merchant).
   idempotency_key: z.string().min(1).max(255).optional(),

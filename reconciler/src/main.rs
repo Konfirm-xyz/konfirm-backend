@@ -96,6 +96,85 @@ fn database_url() -> String {
         .unwrap_or_else(|_| "postgres:///konfirm_dev".to_string())
 }
 
+#[derive(Clone, Copy)]
+enum StrkeyKind {
+    Account,
+    Contract,
+}
+
+const MAINNET_REQUIRED_VARS: &[&str] = &[
+    "HORIZON_URL",
+    "SOROBAN_RPC_URL",
+    "USDC_ISSUER",
+    "EURC_ISSUER",
+    "COMPLIANCE_CONTRACT_ID",
+    "DEPLOYER_ADDRESS",
+];
+
+const STRKEY_VARS: &[(&str, StrkeyKind)] = &[
+    ("USDC_ISSUER", StrkeyKind::Account),
+    ("EURC_ISSUER", StrkeyKind::Account),
+    ("DEPLOYER_ADDRESS", StrkeyKind::Account),
+    ("COMPLIANCE_CONTRACT_ID", StrkeyKind::Contract),
+];
+
+fn is_valid_strkey(value: &str, kind: StrkeyKind) -> bool {
+    match kind {
+        StrkeyKind::Account => stellar_strkey::ed25519::PublicKey::from_string(value).is_ok(),
+        StrkeyKind::Contract => stellar_strkey::Contract::from_string(value).is_ok(),
+    }
+}
+
+/// Validates that mainnet has every required network/asset/contract variable
+/// set and that any set strkey-shaped variables are syntactically valid.
+/// Testnet behaviour is unchanged when variables are unset.
+fn assert_network_ready_with(env: &HashMap<String, String>) -> Result<()> {
+    let network = env.get("STELLAR_NETWORK").map(|s| s.trim()).unwrap_or("");
+    let is_mainnet = network == "mainnet";
+
+    if is_mainnet {
+        let missing: Vec<&str> = MAINNET_REQUIRED_VARS
+            .iter()
+            .copied()
+            .filter(|var| env.get(*var).map(|s| s.trim()).unwrap_or("").is_empty())
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "STELLAR_NETWORK=mainnet requires these environment variables to be set: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
+    let mut invalid = Vec::new();
+    for (var, kind) in STRKEY_VARS {
+        if let Some(val) = env.get(*var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !is_valid_strkey(val, *kind) {
+                let expected = match kind {
+                    StrkeyKind::Account => "account (G...)",
+                    StrkeyKind::Contract => "contract (C...)",
+                };
+                invalid.push(format!("{var} is not a valid Stellar {expected} strkey"));
+            }
+        }
+    }
+
+    if !invalid.is_empty() {
+        let label = if network.is_empty() { "testnet" } else { network };
+        bail!(
+            "STELLAR_NETWORK={label} has invalid identifiers: {}",
+            invalid.join("; ")
+        );
+    }
+
+    Ok(())
+}
+
+fn assert_network_ready() -> Result<()> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    assert_network_ready_with(&env)
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().with_target(false).init();
@@ -176,6 +255,7 @@ impl CursorKey {
 }
 
 async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Result<()> {
+    assert_network_ready()?;
     let store = Store::connect(&database_url()).await?;
     let horizon = HorizonClient::new(&horizon_url());
 
@@ -233,6 +313,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
 // but a single merchant's transient Horizon trouble no longer takes any
 // other merchant's polling down with it — see watch_merchant_supervised.
 async fn watch_all(interval_secs: u64) -> Result<()> {
+    assert_network_ready()?;
     let store = Store::connect(&database_url()).await?;
     spawn_liveness_watchdog();
 
@@ -702,5 +783,86 @@ mod shared_config_tests {
             serde_json::from_str(include_str!("../../src/common/stellar-assets.json")).unwrap();
         assert_eq!(shared["testnet"]["USDC"], USDC_TESTNET_ISSUER);
         assert_eq!(shared["testnet"]["EURC"], EURC_TESTNET_ISSUER);
+    }
+}
+
+#[cfg(test)]
+mod network_guard_tests {
+    use super::{assert_network_ready_with, MAINNET_REQUIRED_VARS};
+    use std::collections::HashMap;
+
+    const VALID_ACCOUNT: &str = "GAEMG5TVLEIQYCY3XB4EJT742DIE3FQO53RSESSYJQUZIWZOJQIZATJS";
+    const VALID_CONTRACT: &str = "CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY";
+
+    fn complete_mainnet_env() -> HashMap<String, String> {
+        HashMap::from([
+            ("STELLAR_NETWORK".to_string(), "mainnet".to_string()),
+            ("HORIZON_URL".to_string(), "https://horizon.stellar.org".to_string()),
+            ("SOROBAN_RPC_URL".to_string(), "https://mainnet.sorobanrpc.com".to_string()),
+            ("USDC_ISSUER".to_string(), VALID_ACCOUNT.to_string()),
+            ("EURC_ISSUER".to_string(), VALID_ACCOUNT.to_string()),
+            ("COMPLIANCE_CONTRACT_ID".to_string(), VALID_CONTRACT.to_string()),
+            ("DEPLOYER_ADDRESS".to_string(), VALID_ACCOUNT.to_string()),
+        ])
+    }
+
+    #[test]
+    fn testnet_and_unset_allow_missing_vars() {
+        assert!(assert_network_ready_with(&HashMap::new()).is_ok());
+
+        let testnet_env = HashMap::from([
+            ("STELLAR_NETWORK".to_string(), "testnet".to_string()),
+        ]);
+        assert!(assert_network_ready_with(&testnet_env).is_ok());
+    }
+
+    #[test]
+    fn mainnet_with_all_required_vars_passes() {
+        let env = complete_mainnet_env();
+        assert!(assert_network_ready_with(&env).is_ok());
+    }
+
+    #[test]
+    fn mainnet_fails_when_any_required_var_is_missing_or_empty() {
+        for var in MAINNET_REQUIRED_VARS {
+            let mut missing_env = complete_mainnet_env();
+            missing_env.remove(*var);
+            let err = assert_network_ready_with(&missing_env)
+                .expect_err(&format!("expected error when {var} is missing"));
+            assert!(
+                err.to_string().contains(var),
+                "error {err:?} should name missing variable {var}"
+            );
+
+            let mut empty_env = complete_mainnet_env();
+            empty_env.insert((*var).to_string(), "   ".to_string());
+            let err = assert_network_ready_with(&empty_env)
+                .expect_err(&format!("expected error when {var} is empty"));
+            assert!(
+                err.to_string().contains(var),
+                "error {err:?} should name empty variable {var}"
+            );
+        }
+    }
+
+    #[test]
+    fn mainnet_fails_when_any_strkey_is_malformed_or_wrong_kind() {
+        for (var, bad_val) in [
+            ("USDC_ISSUER", "not-a-strkey"),
+            ("USDC_ISSUER", VALID_CONTRACT),
+            ("EURC_ISSUER", "not-a-strkey"),
+            ("DEPLOYER_ADDRESS", VALID_CONTRACT),
+            ("COMPLIANCE_CONTRACT_ID", "not-a-strkey"),
+            ("COMPLIANCE_CONTRACT_ID", VALID_ACCOUNT),
+        ] {
+            let mut env = complete_mainnet_env();
+            env.insert(var.to_string(), bad_val.to_string());
+            let err = assert_network_ready_with(&env)
+                .expect_err(&format!("expected error for malformed {var}={bad_val}"));
+            assert!(
+                err.to_string().contains(var),
+                "error {err:?} should name invalid variable {var}"
+            );
+        }
     }
 }
