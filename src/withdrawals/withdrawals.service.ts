@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { BASE_FEE, Memo, Operation, TransactionBuilder, Horizon } from '@stellar/stellar-sdk';
 import { resolveAsset } from '../common/asset';
 import { withRetry } from '../common/retry';
@@ -113,6 +113,9 @@ export class WithdrawalsService {
   // Konfirm builds that payment the same way checkout builds one — for the
   // merchant's own wallet to sign. No new custody model here either.
   async prepareWithdrawalTx(account: string, currency: string, txn: WithdrawTransaction) {
+    if (txn.status !== 'pending_user_transfer_start') {
+      throw new ConflictException(`this cash-out is not waiting for your payment (status: ${txn.status})`);
+    }
     if (!txn.withdraw_anchor_account || !txn.withdraw_memo || !txn.withdraw_memo_type || !txn.amount_in) {
       throw new BadRequestException('the cash-out partner has not confirmed transfer details yet');
     }

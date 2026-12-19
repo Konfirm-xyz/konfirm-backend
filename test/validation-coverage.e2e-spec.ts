@@ -373,4 +373,32 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
       expect(res.body.id).toBe(paymentId);
     });
   });
+
+  describe('fees: settlement :id UUID validation', () => {
+    const thirtySixDashes = '-'.repeat(36);
+    let merchantCookie: string;
+
+    beforeAll(async () => {
+      const loginRes = await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: merchantEmail, password: 'merchant-password-123' })
+        .expect(200);
+      merchantCookie = loginRes.headers['set-cookie'][0].split(';')[0];
+    });
+
+    it('rejects 36-dash non-UUID on POST /fees/settlements/:id/submit with 400', async () => {
+      await request(app.getHttpServer())
+        .post(`/fees/settlements/${thirtySixDashes}/submit`)
+        .set('Cookie', merchantCookie)
+        .send({ signed_xdr: 'A'.repeat(25) })
+        .expect(400);
+    });
+
+    it('rejects 36-dash non-UUID on POST /fees/settlements/:id/dispute with 400', async () => {
+      await request(app.getHttpServer())
+        .post(`/fees/settlements/${thirtySixDashes}/dispute`)
+        .set('Cookie', merchantCookie)
+        .expect(400);
+    });
+  });
 });
