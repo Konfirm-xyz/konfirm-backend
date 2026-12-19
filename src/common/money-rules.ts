@@ -16,6 +16,10 @@ const STROOPS_PER_UNIT = 10_000_000n;
 // var) are still accepted. Digits past the seventh decimal are truncated.
 const DECIMAL_PATTERN = /^(\d+(\.\d*)?|\.\d+)$/;
 
+// Strict pattern for env-configured minimum balances: digits with an optional
+// fraction of at most seven decimals. No sign, no exponent, no empty string.
+const MIN_BALANCE_PATTERN = /^\d+(\.\d{1,7})?$/;
+
 export function toStroops(decimal: string): bigint {
   const value = decimal.trim();
   if (!DECIMAL_PATTERN.test(value)) {
@@ -51,4 +55,23 @@ export function owedFee(amount: string, bps: number, floor = '0'): string {
 // floor, which is today's behaviour. The reconciler reads the same variable.
 export function platformFeeFloor(env: NodeJS.ProcessEnv = process.env): string {
   return env.PLATFORM_FEE_FLOOR || '0';
+}
+
+// Parses a *_MIN_USDC_BALANCE env var into exact stroops. Returns null when the
+// variable is unset, empty, or whitespace-only (callers treat that as "no
+// minimum configured"). Throws a RangeError for any other value that does not
+// match the strict decimal pattern, so a bad value fails closed instead of
+// silently sweeping the whole balance or throwing later in toStroops.
+export function parseMinBalanceEnv(
+  name: string,
+  env: NodeJS.ProcessEnv = process.env,
+): bigint | null {
+  const raw = env[name];
+  if (raw === undefined) return null;
+  const value = raw.trim();
+  if (value === '') return null;
+  if (!MIN_BALANCE_PATTERN.test(value)) {
+    throw new RangeError(`${name} is not a valid non-negative decimal amount: ${JSON.stringify(raw)}`);
+  }
+  return toStroops(value);
 }

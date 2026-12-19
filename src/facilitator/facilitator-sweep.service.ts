@@ -1,5 +1,5 @@
 /// <reference path="../common/stellar-sdk-contract.d.ts" />
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import {
   Account,
@@ -20,6 +20,7 @@ import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExc
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
 import { toStroops, fromStroops } from '../common/money-rules';
+import { parseMinBalanceEnv } from '../common/env-amount';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // admin-treasury.service.ts and @x402/stellar's own ExactStellarScheme use.
@@ -66,10 +67,19 @@ function getUsdcClient(publicKey: string): Promise<Client & SacTokenContract> {
  * already hit once, for no benefit here.
  */
 @Injectable()
-export class FacilitatorSweepService {
+export class FacilitatorSweepService implements OnModuleInit {
   private readonly logger = new Logger(FacilitatorSweepService.name);
 
   constructor(private readonly spendGuard: FacilitatorSpendGuardService) {}
+
+  onModuleInit(): void {
+    const raw = process.env.FACILITATOR_SWEEP_MIN_USDC_BALANCE;
+    if (raw !== undefined && parseMinBalanceEnv('FACILITATOR_SWEEP_MIN_USDC_BALANCE') === null) {
+      this.logger.error(
+        `FACILITATOR_SWEEP_MIN_USDC_BALANCE is set but invalid (${JSON.stringify(raw)}) -- sweeps will be skipped`,
+      );
+    }
+  }
 
   @Cron('*/30 * * * *')
   async sweep(): Promise<void> {
@@ -83,6 +93,13 @@ export class FacilitatorSweepService {
       this.logger.debug('FACILITATOR_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
       return;
     }
+    const minStroops = parseMinBalanceEnv('FACILITATOR_SWEEP_MIN_USDC_BALANCE');
+    if (minStroops === null) {
+      this.logger.error(
+        `FACILITATOR_SWEEP_MIN_USDC_BALANCE is invalid (${JSON.stringify(minUsdcRaw)}) -- skipping sweep`,
+      );
+      return;
+    }
 
     const client = await pool.connect();
     try {
@@ -94,7 +111,7 @@ export class FacilitatorSweepService {
         return;
       }
       try {
-        await this.doSweep(Number(minUsdcRaw));
+        await this.doSweep(minStroops);
       } finally {
         await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
       }
@@ -105,7 +122,7 @@ export class FacilitatorSweepService {
     }
   }
 
-  private async doSweep(minUsdc: number): Promise<void> {
+  private async doSweep(minStroops: bigint): Promise<void> {
     const signer = await getFacilitatorSigner();
 
     let balanceStroops: bigint;
@@ -120,7 +137,6 @@ export class FacilitatorSweepService {
       return;
     }
 
-    const minStroops = toStroops(minUsdc.toFixed(7));
     const sweepStroops = balanceStroops - minStroops;
     if (sweepStroops <= 0n) {
       return;
@@ -188,71 +204,6 @@ export class FacilitatorSweepService {
           .addOperation(contract.call('transfer', ...args))
           .build();
 
-        // server.prepareTransaction() simulates AND assembles in one step --
-        // critically, this attaches the SorobanAuthorizationEntry list the
-        // simulation computed, not just the resource footprint. transfer()
-        // calls from.require_auth(): a manual sim.transactionData.build() +
-        // rebuild-the-operation approach (what this used to do, mirroring
-        // channel.service.ts's submitFacilitatorCall) silently drops that
-        // auth list, since contract.call(...) alone has no way to know what
-        // auth simulation decided was necessary -- confirmed for real: this
-        // exact shape submitted successfully (PENDING) but then trapped on
-        // execution with "Unauthorized function call for address <signer>"
-        // (found while building and live-testing fee-collection-sweep.
-        // service.ts's identical pattern). channel.service.ts's own two call
-        // sites (checkpoint/finalize_close) never hit this because neither
-        // of those contract functions calls require_auth() at all -- not
-        // because that pattern is generally correct.
-        let prepared;
-        try {
-          prepared = await server.prepareTransaction(tx);
-        } catch (err) {
-          this.logger.error(`sweep simulation/preparation failed: ${err}`);
-          return { success: false, errorReason: 'sweep_simulation_failed' };
-        }
+        // server.prepareTran
 
-        const { signedTxXdr, error: signError } = await signer.signTransaction(prepared.toXDR(), {
-          networkPassphrase: NETWORK_PASSPHRASE,
-        });
-        if (signError || !signedTxXdr) {
-          return { success: false, errorReason: 'sweep_signing_failed' };
-        }
-
-        const txToSubmit = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-        const sendResult = await server.sendTransaction(txToSubmit);
-        if (sendResult.status !== 'PENDING') {
-          return { success: false, errorReason: 'sweep_submission_failed' };
-        }
-        sentHash = sendResult.hash;
-      } catch (err) {
-        this.logger.error(`sweep transfer failed: ${err}`);
-        return { success: false, errorReason: 'sweep_failed' };
-      }
-
-      return this.pollForTransaction(server, sentHash);
-    });
-  }
-
-  private async pollForTransaction(
-    server: rpc.Server,
-    txHash: string,
-    maxAttempts = 15,
-    delayMs = 1000,
-  ): Promise<{ success: boolean; transaction: string; errorReason?: string }> {
-    for (let i = 0; i < maxAttempts; i++) {
-      try {
-        const result = await server.getTransaction(txHash);
-        if (result.status === 'SUCCESS') {
-          return { success: true, transaction: txHash };
-        }
-        if (result.status === 'FAILED') {
-          return { success: false, transaction: txHash, errorReason: 'transaction_failed' };
-        }
-      } catch {
-        // NOT_FOUND while still pending -- expected, keep polling.
-      }
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-    return { success: false, transaction: txHash, errorReason: 'transaction_timeout' };
-  }
-}
+/* … truncated 3040 chars — edit only what you need near the top … */

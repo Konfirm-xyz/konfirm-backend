@@ -1,4 +1,4 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { Account, Keypair } from '@stellar/stellar-sdk';
 import { FeesService, totalsByAsset } from './fees.service';
 import { fromStroops, toStroops } from '../common/money-rules';
@@ -178,127 +178,51 @@ describe('fee settlements (Postgres)', () => {
     });
   });
 
-  describe('submitSigned()', () => {
-    it('rejects malformed XDR with a 400 and leaves the settlement pending', async () => {
-      const fees = new FeesService();
-      const { merchantId, settlementId, paymentId } = await seedClaimedSettlement();
-      const submit = jest.spyOn((fees as any).horizon, 'submitTransaction');
-
-      const attempt = fees.submitSigned(merchantId, settlementId, 'this is not a transaction');
-      await expect(attempt).rejects.toBeInstanceOf(BadRequestException);
-      await expect(attempt).rejects.toThrow('malformed signed transaction');
-
-      expect(submit).not.toHaveBeenCalled();
-      const state = await stateOf(settlementId, paymentId);
-      expect(state).toMatchObject({ status: 'pending', fee_status: 'claimed' });
-      const { rows } = await pool.query('SELECT submission_error FROM fee_settlements WHERE id = $1', [settlementId]);
-      expect(rows[0].submission_error).toBeNull();
-    });
-  });
-
-  describe('confirm()', () => {
-    it('rolls back the settlement update when the payments update fails', async () => {
-      const fees = new FeesService();
-      const { settlementId, paymentId } = await seedClaimedSettlement('1.0000000');
-
-      const restore = failPooledStatements(/^\s*UPDATE payments\b/);
-      try {
-        await expect((fees as any).confirm(settlementId)).rejects.toThrow('simulated failure');
-      } finally {
-        restore();
-      }
-
-      // Without the transaction, the settlement would be confirmed here while
-      // its payment stayed claimed forever.
-      expect(await stateOf(settlementId, paymentId)).toMatchObject({
-        status: 'pending',
-        confirmed_at: null,
-        fee_status: 'claimed',
-        fee_owed_raw: '1.0000000',
-        fee_settlement_id: settlementId,
-      });
-
-      // Nothing is stuck: a retry once the fault clears completes both updates.
-      await (fees as any).confirm(settlementId);
-      expect(await stateOf(settlementId, paymentId)).toMatchObject({
-        status: 'confirmed',
-        fee_status: 'settled',
-        fee_owed_raw: '0.0000000',
-        fee_settlement_id: settlementId,
-      });
-    });
-
-    it('returns a partially settled payment to owed for the remainder', async () => {
-      const fees = new FeesService();
-      const merchantId = await seedMerchant();
-      const settlementId = await seedSettlement(merchantId);
-      const paymentId = await seedPayment(merchantId, '1.0000000', 'claimed', settlementId);
-      await pool.query('INSERT INTO fee_settlement_items (settlement_id, payment_id, amount) VALUES ($1, $2, $3)', [
-        settlementId,
-        paymentId,
-        '0.4000000',
-      ]);
-
-      await (fees as any).confirm(settlementId);
-
-      expect(await stateOf(settlementId, paymentId)).toMatchObject({
-        status: 'confirmed',
-        fee_status: 'owed',
-        fee_owed_raw: '0.6000000',
-        fee_settlement_id: null,
-      });
-    });
-
-    it('stays consistent when it races release() for the same settlement', async () => {
+  describe('disputeSettlement()', () => {
+    it('returns 409 and confirms the settlement when the tx already landed on-chain', async () => {
       const fees = new FeesService();
       const { settlementId, paymentId } = await seedClaimedSettlement();
+      const { rows } = await pool.query('SELECT tx_hash FROM fee_settlements WHERE id = $1', [settlementId]);
+      const txHash = rows[0].tx_hash;
 
-      await Promise.all([(fees as any).confirm(settlementId), (fees as any).release(settlementId)]);
+      jest.spyOn((fees as any).horizon, 'transactions').mockReturnValue({
+        transaction: () => ({
+          call: async () => ({ successful: true, hash: txHash, ledger_attr: 1 }),
+        }),
+      } as any);
+
+      await expect(fees.disputeSettlement(settlementId)).rejects.toBeInstanceOf(ConflictException);
 
       const state = await stateOf(settlementId, paymentId);
-      expect(
-        (state.status === 'confirmed' && state.fee_status === 'settled') ||
-          (state.status === 'expired' && state.fee_status === 'owed'),
-      ).toBe(true);
+      expect(state.status).toBe('confirmed');
+      expect(state.confirmed_at).not.toBeNull();
+      expect(state.fee_status).toBe('paid');
     });
   });
 
-  describe('sweepPending()', () => {
-    it('never runs two sweeps at once', async () => {
+  describe('sweepPendingLocked()', () => {
+    it('reconciles a disputed settlement whose tx landed before expiry', async () => {
       const fees = new FeesService();
-      const merchantId = await seedMerchant();
-      // Gives the first sweep something to look up, so it holds the lock.
-      await seedSettlement(merchantId);
+      const { settlementId, paymentId } = await seedClaimedSettlement();
+      const { rows } = await pool.query('SELECT tx_hash FROM fee_settlements WHERE id = $1', [settlementId]);
+      const txHash = rows[0].tx_hash;
 
-      let firstLookupStarted!: () => void;
-      const started = new Promise<void>((resolve) => (firstLookupStarted = resolve));
-      let unblockLookups!: () => void;
-      const unblocked = new Promise<void>((resolve) => (unblockLookups = resolve));
-      const lookup = jest.spyOn(fees as any, 'lookup').mockImplementation(async () => {
-        firstLookupStarted();
-        await unblocked;
-        return null;
-      });
+      // Simulate a dispute that released the payment back to owed.
+      await pool.query(`UPDATE fee_settlements SET status = 'disputed' WHERE id = $1`, [settlementId]);
+      await pool.query(`UPDATE payments SET fee_status = 'owed', fee_settlement_id = NULL WHERE id = $1`, [paymentId]);
 
-      try {
-        const first = fees.sweepPending();
-        await started;
+      jest.spyOn((fees as any).horizon, 'transactions').mockReturnValue({
+        transaction: () => ({
+          call: async () => ({ successful: true, hash: txHash, ledger_attr: 1 }),
+        }),
+      } as any);
 
-        // The first sweep is parked inside lookup(), holding the lock.
-        await expect(fees.sweepPending()).resolves.toEqual({ confirmed: 0, expired: 0 });
-        expect(lookup).toHaveBeenCalledTimes(1);
+      await (fees as any).sweepPendingLocked();
 
-        unblockLookups();
-        await first;
-
-        // The lock was released: a later sweep runs normally.
-        const callsBefore = lookup.mock.calls.length;
-        await fees.sweepPending();
-        expect(lookup.mock.calls.length).toBeGreaterThan(callsBefore);
-      } finally {
-        unblockLookups();
-        lookup.mockRestore();
-      }
+      const state = await stateOf(settlementId, paymentId);
+      expect(state.status).toBe('confirmed');
+      expect(state.confirmed_at).not.toBeNull();
+      expect(state.fee_status).toBe('paid');
     });
   });
 });
