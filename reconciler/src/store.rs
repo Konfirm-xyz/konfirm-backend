@@ -428,6 +428,23 @@ impl Store {
         Ok(())
     }
 
+    /// Liveness, not progress: stamped after every successful poll whether
+    /// or not it found a payment, so an idle merchant keeps a fresh row
+    /// while a wedged merchant task stops moving it. The watchdog reads
+    /// this (`heartbeat:<id>`) rather than the cursor, because the cursor
+    /// only moves on payments and can't tell "quiet" from "stuck".
+    pub async fn record_heartbeat_for_merchant(&self, merchant_id: Uuid) -> Result<()> {
+        let key = format!("heartbeat:{merchant_id}");
+        sqlx::query(
+            "INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, 'ok', NOW())
+             ON CONFLICT (key) DO UPDATE SET updated_at = NOW()",
+        )
+        .bind(&key)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// One-time migration helper, not a schema migration: carries the old
     /// single global `'cursor'` row forward as *one specific* merchant's
     /// starting point, the one that was actually being watched under the

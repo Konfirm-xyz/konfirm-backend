@@ -3,16 +3,18 @@ import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { captureException, captureMessage } from './sentry';
 
-// How long the reconciler can go without moving its cursor before we call it
+// How long a merchant's poll loop can go without a heartbeat before we call it
 // stalled. Real payments aren't visible on the dashboard while it's stalled
 // (docs/RUNBOOK.md §4), so this is the one failure that makes money look like
 // it never arrived.
 export const RECONCILER_STALL_MINUTES = 10;
 
-// The reconciler writes its cursor on every processed op, so an idle merchant
-// still moves it only on new ops. A stale cursor alone isn't proof of a fault
-// when nobody is paying, so this only fires when there is at least one active
-// merchant to watch.
+// Liveness is judged per active merchant from its `heartbeat:<id>` row, which
+// the reconciler stamps after every successful poll. The cursor can't be used
+// for this: it only moves when a payment is processed, so an idle merchant
+// looks identical to a wedged one. A merchant with no heartbeat yet is aged
+// from its own updated_at (set when it became active), so a just-activated
+// merchant gets the grace window while the reconciler picks it up.
 @Injectable()
 export class ReconcilerWatchdogService {
   private readonly logger = new Logger(ReconcilerWatchdogService.name);
@@ -29,16 +31,30 @@ export class ReconcilerWatchdogService {
     // and Sentry, on the one check meant to raise the alarm.
     try {
       const { rows } = await pool.query(
-        `SELECT
-           (SELECT COUNT(*)::int FROM merchants WHERE status = 'active' AND stellar_base_address IS NOT NULL) AS active_merchants,
-           (SELECT EXTRACT(EPOCH FROM (NOW() - MAX(updated_at))) / 60 FROM reconciler_state) AS age_minutes`,
+        `SELECT m.id,
+                EXTRACT(EPOCH FROM (NOW() - COALESCE(rs.updated_at, m.updated_at))) / 60 AS age_minutes
+           FROM merchants m
+           LEFT JOIN reconciler_state rs ON rs.key = 'heartbeat:' || m.id::text
+          WHERE m.status = 'active' AND m.stellar_base_address IS NOT NULL`,
       );
-      const activeMerchants: number = rows[0].active_merchants;
-      const ageMinutes: number | null = rows[0].age_minutes === null ? null : Number(rows[0].age_minutes);
+      const activeMerchants = rows.length;
+      // Oldest heartbeat across all active merchants, for the return value.
+      const ageMinutes: number | null =
+        activeMerchants === 0 ? null : Math.max(...rows.map((r) => Number(r.age_minutes)));
+      const stuck = rows
+        .filter((r) => Number(r.age_minutes) > RECONCILER_STALL_MINUTES)
+        .map((r) => ({ id: r.id as string, age: Number(r.age_minutes) }));
 
-      const stalled = activeMerchants > 0 && ageMinutes !== null && ageMinutes > RECONCILER_STALL_MINUTES;
+      const stalled = stuck.length > 0;
       if (stalled) {
-        const message = `reconciler looks stalled: cursor last moved ${ageMinutes!.toFixed(1)} min ago with ${activeMerchants} active merchant(s) — payments may not be showing up (see docs/RUNBOOK.md §4)`;
+        // Name the merchants so one wedged task is visible even when the
+        // others are healthy. Capped so a large outage stays a readable alert.
+        const named = stuck
+          .slice(0, 5)
+          .map((s) => `${s.id} (${s.age.toFixed(1)} min)`)
+          .join(', ');
+        const more = stuck.length > 5 ? ` and ${stuck.length - 5} more` : '';
+        const message = `reconciler looks stalled: no poll heartbeat from merchant(s) ${named}${more} of ${activeMerchants} active — payments may not be showing up (see docs/RUNBOOK.md §4)`;
         this.logger.error(message);
         captureMessage(message);
       }

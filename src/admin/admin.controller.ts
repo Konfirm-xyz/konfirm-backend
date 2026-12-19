@@ -60,6 +60,7 @@ const blockAddressSchema = z.object({
 });
 
 const rewindCursorSchema = z.object({
+  merchant_id: z.string().uuid(),
   cursor: z.string().min(1),
 });
 
@@ -476,9 +477,10 @@ export class AdminController {
   @Get('reconciler/status')
   @ApiOperation({
     summary: 'Get reconciler cursor status',
-    description: 'Returns the reconciler\'s current Horizon paging cursor and when it last moved.',
+    description:
+      'Returns one Horizon paging cursor per watched merchant (`watch-all` stores `cursor:<merchant_id>` rows) and when each last moved.',
   })
-  @ApiResponse({ status: 200, description: 'Reconciler status with cursor and last_moved_at.' })
+  @ApiResponse({ status: 200, description: 'Array of per-merchant cursors: merchant_id, key, value, updated_at.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   getReconcilerStatus() {
     return this.reconciler.status();
@@ -490,20 +492,22 @@ export class AdminController {
   @ApiOperation({
     summary: 'Rewind the reconciler cursor',
     description:
-      'Sets the reconciler\'s Horizon cursor to an earlier position. ' +
-      'Backward-only, enforced in code — moving forward past unprocessed payments would permanently skip real transactions. ' +
+      'Sets one merchant\'s Horizon cursor (`cursor:<merchant_id>`) to an earlier position. ' +
+      'Backward-only, enforced in code against that merchant\'s own row — moving forward past unprocessed payments would permanently skip real transactions. ' +
+      'A running watch task holds its cursor in memory, so restart the reconciler after a rewind for it to take effect. ' +
       'Does not add process-level coordination; if the reconciler is running, the same race as the CLI set-cursor still exists.',
   })
   @ApiBody(zodBody(rewindCursorSchema, 'Rewind cursor request'))
-  @ApiResponse({ status: 200, description: 'Previous and new cursor values.' })
+  @ApiResponse({ status: 200, description: 'Merchant id, cursor key, previous and new cursor values.' })
   @ApiResponse({ status: 400, description: 'Cursor would move forward — rejected.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async rewindReconciler(
     @Body(new ZodValidationPipe(rewindCursorSchema)) body: z.infer<typeof rewindCursorSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    const result = await this.reconciler.rewind(body.cursor);
-    await this.actions.log(req.admin.id, 'reconciler.rewind', 'reconciler_cursor', 'cursor', {
+    const result = await this.reconciler.rewind(body.merchant_id, body.cursor);
+    await this.actions.log(req.admin.id, 'reconciler.rewind', 'reconciler_cursor', result.key, {
+      merchant_id: body.merchant_id,
       previous: result.previous,
       new: body.cursor,
     });
