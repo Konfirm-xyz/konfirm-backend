@@ -149,7 +149,11 @@ export class AuthService {
        VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)
        RETURNING id, email, name, stellar_base_address, status`,
       [email, passwordHash, name, stellarBaseAddress, ownCode, promoFeeBps, promoExpiresAt, promoVolumeCap],
-    );
+    ).catch((err: { code?: string }) => {
+      // A concurrent signup passed the pre-check above; map the unique violation to 409 (#439).
+      if (err?.code === '23505') throw new ConflictException('an account with this email already exists');
+      throw err;
+    });
     const merchant = rows[0] as MerchantClaims;
 
     if (referrerId) {
@@ -558,7 +562,13 @@ export class AuthService {
        WHERE id = $1
        RETURNING id, email, name, stellar_base_address, session_version`,
       [merchantId, newEmail],
-    );
+    ).catch((err: { code?: string }) => {
+      // Concurrent signup/change took the address after the pre-check (#439).
+      if (err?.code === '23505') {
+        throw new ConflictException('this email address is now taken — please start the change process again');
+      }
+      throw err;
+    });
     if (rows.length === 0) throw new NotFoundException('merchant not found');
     const row = rows[0];
     const merchant: MerchantClaims = {
