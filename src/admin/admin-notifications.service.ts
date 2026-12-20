@@ -1,3 +1,4 @@
+import { TERMINAL_WITHDRAWAL_STATUSES } from '../common/withdrawal-statuses';
 import { Injectable, Logger } from '@nestjs/common';
 import { pool } from '../db/pool';
 
@@ -107,7 +108,8 @@ export class AdminNotificationsService {
 
   private async stuckWithdrawals(): Promise<AdminNotification[]> {
     const { rows } = await pool.query<{ id: string; created_at: string }>(
-      `SELECT id, created_at FROM withdrawals WHERE status = 'pending' AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at DESC LIMIT 50`,
+      `SELECT id, created_at FROM withdrawal_attempts WHERE (last_status IS NULL OR last_status <> ALL($1::text[])) AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at DESC LIMIT 50`,
+      [TERMINAL_WITHDRAWAL_STATUSES],
     );
     return rows.map((r) => ({
       id: `stuck-withdrawal-${r.id}`,
@@ -122,7 +124,7 @@ export class AdminNotificationsService {
 
   private async blockedAddresses(): Promise<AdminNotification[]> {
     const { rows } = await pool.query<{ address: string; created_at: string }>(
-      `SELECT address, created_at FROM blocked_addresses ORDER BY created_at DESC LIMIT 50`,
+      `SELECT stellar_address AS address, created_at FROM blocked_addresses ORDER BY created_at DESC LIMIT 50`,
     );
     return rows.map((r) => ({
       id: `blocked-address-${r.address}`,
