@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { maskEmail } from '../common/mask-email';
 import { createHash, randomBytes } from 'node:crypto';
 import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
@@ -415,7 +416,9 @@ export class AuthService {
             volumeCapUsdc: row.promo_volume_cap_usdc,
             volumeSoFarUsdc: row.volume_so_far_usdc,
           },
-      referrals,
+      // Referral codes are shared publicly, so never hand a referrer the
+      // referred merchant's login email; return a masked form (#440).
+      referrals: referrals.map((r) => ({ ...r, email: maskEmail(r.email) })),
     };
   }
 
