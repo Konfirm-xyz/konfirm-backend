@@ -679,3 +679,6 @@ I don't have credentials for any of this — these steps need to be done directl
 
 <!-- handsoff-issue-436 -->
 - #436: PATCH /auth/me's updateNameSchema doesn't trim, so a whitespace-only business name is accepted
+
+<!-- handsoff-issue-438 -->
+- #438: No endpoint to resend the signup verification email, though AuthService.signup promises one
