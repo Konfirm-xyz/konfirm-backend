@@ -676,3 +676,6 @@ I don't have credentials for any of this — these steps need to be done directl
 
 <!-- handsoff-issue-62 -->
 - #62: README API reference omits the referral and public Bazaar endpoints
+
+<!-- handsoff-issue-429 -->
+- #429: Owner password reset/change doesn't revoke the owner's merchant_members sessions or credentials
