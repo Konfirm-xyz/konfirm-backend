@@ -53,6 +53,12 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
   return event;
 }
 
+function parseTracesSampleRate(raw: string | undefined): number {
+  const parsed = Number(raw ?? 0);
+  if (Number.isNaN(parsed)) return 0;
+  return Math.min(1, Math.max(0, parsed));
+}
+
 export function initSentry(): void {
   const dsn = process.env.SENTRY_DSN;
   if (!dsn) return;
@@ -60,7 +66,7 @@ export function initSentry(): void {
   Sentry.init({
     dsn,
     environment: process.env.SENTRY_ENVIRONMENT ?? process.env.NODE_ENV,
-    tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0),
+    tracesSampleRate: parseTracesSampleRate(process.env.SENTRY_TRACES_SAMPLE_RATE),
     beforeSend: (event) => scrubEvent(event),
   });
 }
