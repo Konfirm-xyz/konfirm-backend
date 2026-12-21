@@ -13,6 +13,7 @@ import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import { pool } from '../db/pool';
 import { resolveSessionSecret } from '../common/secrets';
+import { buildAppUrl } from '../common/app-url';
 import { MAILER, Mailer } from '../mail/mailer';
 import { normalizeEmail, MerchantClaims } from './auth.service';
 
@@ -78,6 +79,10 @@ export class TeamService {
       throw new ConflictException('this email is already a team member');
     }
 
+    // Resolve the app URL before touching the invite table so a misconfigured
+    // production deploy fails the request instead of inserting a dead invite.
+    const appUrl = buildAppUrl();
+
     // Invalidate any pending invite for this (merchant, email) so the
     // recipient only has one live link at a time.
     await pool.query(
@@ -93,7 +98,6 @@ export class TeamService {
       [merchantId, email, role, sha256(rawToken), invitedByMemberId, INVITE_TTL_HOURS],
     );
 
-    const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
     const { rows: merchantNameRows } = await pool.query('SELECT name FROM merchants WHERE id = $1', [merchantId]);
     const merchantName = merchantNameRows[0]?.name ?? 'your team';
 
@@ -193,4 +197,4 @@ export class TeamService {
       throw invalid();
     }
 
-/* … truncated 5538 chars — edit only what you need near the top … */
+/* … truncated 72 chars — edit only what you need near the top … */
