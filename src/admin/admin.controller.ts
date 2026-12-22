@@ -222,8 +222,13 @@ export class AdminController {
     @Body(new ZodValidationPipe(setMerchantStatusSchema)) body: z.infer<typeof setMerchantStatusSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
-    const merchant = await this.merchants.setStatus(id, body.status);
-    await this.actions.log(req.admin.id, `merchant.${body.status === 'suspended' ? 'suspend' : 'reactivate'}`, 'merchant', id, {
+    const { merchant, previous } = await this.merchants.setStatus(id, body.status);
+    // pending -> active skips email verification, so it gets its own action name.
+    const action =
+      body.status === 'suspended' ? 'suspend' : previous === 'pending' ? 'activate' : 'reactivate';
+    await this.actions.log(req.admin.id, `merchant.${action}`, 'merchant', id, {
+      previous,
+      new: body.status,
       reason: body.reason,
     });
     return merchant;

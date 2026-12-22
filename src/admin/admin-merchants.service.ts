@@ -38,14 +38,18 @@ export class AdminMerchantsService {
   }
 
   async setStatus(id: string, status: 'active' | 'suspended') {
+    // The FROM subquery reads the pre-update row (locked FOR UPDATE), so the
+    // previous status comes back from the same statement for the audit log.
     const { rows } = await pool.query(
-      `UPDATE merchants SET status = $2, updated_at = NOW()
-       WHERE id = $1
-       RETURNING id, email, name, status`,
+      `UPDATE merchants m SET status = $2, updated_at = NOW()
+       FROM (SELECT id, status FROM merchants WHERE id = $1 FOR UPDATE) old
+       WHERE m.id = old.id
+       RETURNING m.id, m.email, m.name, m.status, old.status AS previous_status`,
       [id, status],
     );
     if (rows.length === 0) throw new NotFoundException('merchant not found');
-    return rows[0];
+    const { previous_status: previous, ...merchant } = rows[0];
+    return { merchant, previous: previous as string };
   }
 
   // risk_tier already existed on this table and was already displayed
