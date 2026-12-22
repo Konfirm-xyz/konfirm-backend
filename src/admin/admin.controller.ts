@@ -186,12 +186,12 @@ export class AdminController {
     summary: 'Send a merchant a password-reset email',
     description:
       'Emails the merchant a reset link (same as self-service forgot-password). ' +
-      'Only for active accounts. Admin never sees or sets the password. Logged to admin_actions.',
+      'Not available for suspended accounts (active and pending accounts are allowed). Admin never sees or sets the password. Logged to admin_actions.',
   })
   @ApiParam({ name: 'id', description: 'Merchant UUID', type: 'string' })
   @ApiBody(zodBody(passwordResetSchema, 'Password reset reason'))
   @ApiResponse({ status: 200, description: 'Returns { ok: true }.' })
-  @ApiResponse({ status: 400, description: 'Merchant is not active.' })
+  @ApiResponse({ status: 409, description: 'Merchant is suspended.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
   async sendMerchantPasswordReset(
