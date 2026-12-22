@@ -37,6 +37,12 @@ decision. A claw-back would need to:
 alone can't exhaust the server — but the reconciler (a separate process, its own `sqlx` pool) and any
 other process sharing this database count against the same ceiling.
 
+The reconciler's `sqlx` pool is sized by `RECONCILER_DB_MAX_CONNECTIONS` (default **5**, must be a
+positive integer; invalid values fail at startup). Under `watch-all` every active merchant's poll loop
+shares that one pool, so raise it as merchant count grows. The chosen size is logged once at startup
+("reconciler Postgres pool ready"). If you see pool acquire timeouts, check this value before assuming
+the database is down. Budget it against `max_connections` alongside the API's pool.
+
 **Diagnose:**
 ```bash
 psql -tAc "SELECT count(*), state FROM pg_stat_activity WHERE datname = 'konfirm_dev' GROUP BY state;"
