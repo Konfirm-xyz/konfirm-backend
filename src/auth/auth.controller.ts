@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpCode, Logger, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpCode, Logger, Param, ParseUUIDPipe, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiCookieAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
@@ -385,7 +385,7 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   @ApiResponse({ status: 403, description: 'Only owners can remove members.' })
   @ApiResponse({ status: 404, description: 'Member not found.' })
-  async removeTeamMember(@Param('id') memberId: string, @Req() req: AuthedRequest) {
+  async removeTeamMember(@Param('id', new ParseUUIDPipe()) memberId: string, @Req() req: AuthedRequest) {
     const actingMemberId = req.merchant.member_id;
     if (!actingMemberId) {
       throw new BadRequestException('bootstrap your team owner row first via POST /auth/team/bootstrap-owner before managing members');

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { ADMIN_MAX_LIMIT } from './admin.constants';
+import { isUuid } from '../common/numeric-validation';
 
 /**
  * Shared query-param schemas for admin list endpoints.
@@ -96,7 +97,7 @@ const optionalIsoDate = z
 
 /** `{ limit, offset, admin_id, action, target_type, target_id, from, to }` for the admin activity feed. */
 export const activityQuerySchema = listQuerySchema.extend({
-  admin_id: optionalTrimmedString,
+  admin_id: optionalTrimmedString.refine((v) => v === undefined || isUuid(v), { message: 'must be a valid UUID' }),
   action: optionalTrimmedString,
   target_type: optionalTrimmedString,
   target_id: optionalTrimmedString,

@@ -1,5 +1,6 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { pool } from '../db/pool';
+import { safeSource } from './admin-notifications-safe-source';
 
 export type AdminNotificationSeverity = 'critical' | 'warning' | 'info';
 
@@ -31,12 +32,12 @@ export class AdminNotificationsService {
   async list(): Promise<AdminNotification[]> {
     const [settlementFailures, disputedPayments, stuckWithdrawals, blockedAddresses, staleAttestations, facilitatorHalt] =
       await Promise.all([
-        this.settlementFailures(),
-        this.disputedPayments(),
-        this.stuckWithdrawals(),
-        this.blockedAddresses(),
-        this.staleAttestations(),
-        this.facilitatorHalt(),
+        safeSource(this.logger, 'settlementFailures', () => this.settlementFailures()),
+        safeSource(this.logger, 'disputedPayments', () => this.disputedPayments()),
+        safeSource(this.logger, 'stuckWithdrawals', () => this.stuckWithdrawals()),
+        safeSource(this.logger, 'blockedAddresses', () => this.blockedAddresses()),
+        safeSource(this.logger, 'staleAttestations', () => this.staleAttestations()),
+        safeSource(this.logger, 'facilitatorHalt', () => this.facilitatorHalt()),
       ]);
 
     return [
