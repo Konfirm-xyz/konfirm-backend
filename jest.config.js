@@ -54,7 +54,7 @@ module.exports = {
     {
       ...shared,
       displayName: 'fast',
-      testMatch: ['<rootDir>/src/**/*.spec.ts', '<rootDir>/test/**/*.spec.ts', '<rootDir>/test/**/*.e2e-spec.ts'],
+      testMatch: ['<rootDir>/src/**/*.spec.ts', '<rootDir>/test/**/*.spec.ts', '<rootDir>/test/**/*.e2e-spec.ts', '<rootDir>/db/**/*.spec.ts'],
       testPathIgnorePatterns: ['/node_modules/', ...LIVE_NETWORK_SPECS],
       testTimeout: 20_000,
     },
