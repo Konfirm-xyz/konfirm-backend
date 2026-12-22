@@ -1,5 +1,7 @@
+import { TERMINAL_WITHDRAWAL_STATUSES } from '../common/withdrawal-statuses';
 import { Injectable, Logger } from '@nestjs/common';
 import { pool } from '../db/pool';
+import { safeSource } from './admin-notifications-safe-source';
 
 export type AdminNotificationSeverity = 'critical' | 'warning' | 'info';
 
@@ -31,12 +33,12 @@ export class AdminNotificationsService {
   async list(): Promise<AdminNotification[]> {
     const [settlementFailures, disputedPayments, stuckWithdrawals, blockedAddresses, staleAttestations, facilitatorHalt] =
       await Promise.all([
-        this.settlementFailures(),
-        this.disputedPayments(),
-        this.stuckWithdrawals(),
-        this.blockedAddresses(),
-        this.staleAttestations(),
-        this.facilitatorHalt(),
+        safeSource(this.logger, 'settlementFailures', () => this.settlementFailures()),
+        safeSource(this.logger, 'disputedPayments', () => this.disputedPayments()),
+        safeSource(this.logger, 'stuckWithdrawals', () => this.stuckWithdrawals()),
+        safeSource(this.logger, 'blockedAddresses', () => this.blockedAddresses()),
+        safeSource(this.logger, 'staleAttestations', () => this.staleAttestations()),
+        safeSource(this.logger, 'facilitatorHalt', () => this.facilitatorHalt()),
       ]);
 
     return [
@@ -107,7 +109,8 @@ export class AdminNotificationsService {
 
   private async stuckWithdrawals(): Promise<AdminNotification[]> {
     const { rows } = await pool.query<{ id: string; created_at: string }>(
-      `SELECT id, created_at FROM withdrawals WHERE status = 'pending' AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at DESC LIMIT 50`,
+      `SELECT id, created_at FROM withdrawal_attempts WHERE (last_status IS NULL OR last_status <> ALL($1::text[])) AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at DESC LIMIT 50`,
+      [TERMINAL_WITHDRAWAL_STATUSES],
     );
     return rows.map((r) => ({
       id: `stuck-withdrawal-${r.id}`,
@@ -122,7 +125,7 @@ export class AdminNotificationsService {
 
   private async blockedAddresses(): Promise<AdminNotification[]> {
     const { rows } = await pool.query<{ address: string; created_at: string }>(
-      `SELECT address, created_at FROM blocked_addresses ORDER BY created_at DESC LIMIT 50`,
+      `SELECT stellar_address AS address, created_at FROM blocked_addresses ORDER BY created_at DESC LIMIT 50`,
     );
     return rows.map((r) => ({
       id: `blocked-address-${r.address}`,

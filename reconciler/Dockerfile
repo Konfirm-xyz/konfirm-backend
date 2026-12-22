@@ -26,12 +26,16 @@ FROM debian:bookworm-slim
 # stage) and ca-certificates stay; libdbus-1-3/libudev1 are gone along with
 # the `stellar` binary that was the only thing needing them.
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --no-create-home reconciler
 COPY --from=builder /build/target/release/konfirm-reconciler /usr/local/bin/konfirm-reconciler
 
+USER reconciler
+
 # No internal `while true` restart loop here — the hosting platform's own
-# restart-on-exit policy relaunches this when `watch` exits (hitting
-# max_polls, or an error), which is simpler than nesting two restart
-# mechanisms. RECONCILER_MAX_POLLS defaults high so that isn't the normal
-# way this process ends in production.
-ENTRYPOINT ["/bin/sh", "-c", "exec konfirm-reconciler watch \"$MERCHANT_STELLAR_ADDRESS\" \"${RECONCILER_MAX_POLLS:-999999}\" \"${RECONCILER_INTERVAL_SECS:-3}\""]
+# restart-on-exit policy relaunches this when `watch-all` exits (an error),
+# which is simpler than nesting two restart mechanisms. `watch-all` watches
+# every active merchant concurrently and runs the liveness watchdog.
+# MERCHANT_STELLAR_ADDRESS is optional and only used for the one-time legacy
+# cursor bootstrap.
+ENTRYPOINT ["/bin/sh", "-c", "exec konfirm-reconciler watch-all \"${RECONCILER_INTERVAL_SECS:-3}\""]

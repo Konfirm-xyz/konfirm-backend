@@ -6,11 +6,11 @@ mod store;
 mod verdict;
 
 use anyhow::{bail, Context, Result};
-use horizon::HorizonClient;
+use horizon::{HorizonClient, PaymentOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::{Merchant, Store};
+use store::{Merchant, SeedOutcome, Store};
 use uuid::Uuid;
 
 const HORIZON_TESTNET_DEFAULT: &str = "https://horizon-testnet.stellar.org";
@@ -91,9 +91,97 @@ fn platform_fee_address() -> Option<String> {
     std::env::var("PLATFORM_FEE_ADDRESS").ok()
 }
 
+// Either env var marking this a production deployment. Only used to gate
+// `seed-merchant`, which is a scripting convenience and must not run against
+// production data without an explicit --force.
+fn is_production() -> bool {
+    ["NODE_ENV", "RECONCILER_ENV"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| v.trim().eq_ignore_ascii_case("production")))
+}
+
 fn database_url() -> String {
     std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres:///konfirm_dev".to_string())
+}
+
+#[derive(Clone, Copy)]
+enum StrkeyKind {
+    Account,
+    Contract,
+}
+
+const MAINNET_REQUIRED_VARS: &[&str] = &[
+    "HORIZON_URL",
+    "SOROBAN_RPC_URL",
+    "USDC_ISSUER",
+    "EURC_ISSUER",
+    "COMPLIANCE_CONTRACT_ID",
+    "DEPLOYER_ADDRESS",
+];
+
+const STRKEY_VARS: &[(&str, StrkeyKind)] = &[
+    ("USDC_ISSUER", StrkeyKind::Account),
+    ("EURC_ISSUER", StrkeyKind::Account),
+    ("DEPLOYER_ADDRESS", StrkeyKind::Account),
+    ("COMPLIANCE_CONTRACT_ID", StrkeyKind::Contract),
+];
+
+fn is_valid_strkey(value: &str, kind: StrkeyKind) -> bool {
+    match kind {
+        StrkeyKind::Account => stellar_strkey::ed25519::PublicKey::from_string(value).is_ok(),
+        StrkeyKind::Contract => stellar_strkey::Contract::from_string(value).is_ok(),
+    }
+}
+
+/// Validates that mainnet has every required network/asset/contract variable
+/// set and that any set strkey-shaped variables are syntactically valid.
+/// Testnet behaviour is unchanged when variables are unset.
+fn assert_network_ready_with(env: &HashMap<String, String>) -> Result<()> {
+    let network = env.get("STELLAR_NETWORK").map(|s| s.trim()).unwrap_or("");
+    let is_mainnet = network == "mainnet";
+
+    if is_mainnet {
+        let missing: Vec<&str> = MAINNET_REQUIRED_VARS
+            .iter()
+            .copied()
+            .filter(|var| env.get(*var).map(|s| s.trim()).unwrap_or("").is_empty())
+            .collect();
+        if !missing.is_empty() {
+            bail!(
+                "STELLAR_NETWORK=mainnet requires these environment variables to be set: {}",
+                missing.join(", ")
+            );
+        }
+    }
+
+    let mut invalid = Vec::new();
+    for (var, kind) in STRKEY_VARS {
+        if let Some(val) = env.get(*var).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            if !is_valid_strkey(val, *kind) {
+                let expected = match kind {
+                    StrkeyKind::Account => "account (G...)",
+                    StrkeyKind::Contract => "contract (C...)",
+                };
+                invalid.push(format!("{var} is not a valid Stellar {expected} strkey"));
+            }
+        }
+    }
+
+    if !invalid.is_empty() {
+        let label = if network.is_empty() { "testnet" } else { network };
+        bail!(
+            "STELLAR_NETWORK={label} has invalid identifiers: {}",
+            invalid.join("; ")
+        );
+    }
+
+    Ok(())
+}
+
+fn assert_network_ready() -> Result<()> {
+    let env: HashMap<String, String> = std::env::vars().collect();
+    assert_network_ready_with(&env)
 }
 
 #[tokio::main]
@@ -103,16 +191,31 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("seed-merchant") => {
-            let stellar_address = args
-                .get(2)
-                .expect("usage: seed-merchant <stellar_base_address> <email> <name>");
-            let email = args.get(3).expect("email required");
-            let name = args.get(4).cloned().unwrap_or_else(|| "Demo Merchant".to_string());
+            let force = args.iter().skip(2).any(|a| a == "--force");
+            let positional: Vec<&String> = args.iter().skip(2).filter(|a| a.as_str() != "--force").collect();
+            let stellar_address = positional
+                .first()
+                .expect("usage: seed-merchant <stellar_base_address> <email> [name] [--force]")
+                .as_str();
+            let email = positional.get(1).expect("email required").as_str();
+            let name = positional.get(2).map(|s| s.to_string()).unwrap_or_else(|| "Demo Merchant".to_string());
+            if is_production() && !force {
+                bail!("refusing to seed-merchant with NODE_ENV/RECONCILER_ENV=production without --force");
+            }
             let store = Store::connect(&database_url()).await?;
-            let merchant = store
-                .upsert_merchant_by_stellar_address(stellar_address, email, &name)
-                .await?;
-            tracing::info!(merchant_id = %merchant.id, stellar_address, fee_bps = merchant.fee_bps, "merchant seeded in Postgres");
+            match store.seed_merchant(stellar_address, email, &name, force).await? {
+                SeedOutcome::Created(merchant) => {
+                    tracing::info!(merchant_id = %merchant.id, stellar_address, fee_bps = merchant.fee_bps, "merchant seeded in Postgres");
+                }
+                SeedOutcome::Overwritten { merchant, previous_address } => {
+                    tracing::warn!(
+                        merchant_id = %merchant.id,
+                        old_stellar_address = ?previous_address,
+                        new_stellar_address = stellar_address,
+                        "--force: overwrote existing merchant's payout address"
+                    );
+                }
+            }
             Ok(())
         }
         Some("watch") => {
@@ -176,6 +279,9 @@ impl CursorKey {
 }
 
 async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Result<()> {
+    assert_network_ready()?;
+    // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
+    money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
     let horizon = HorizonClient::new(&horizon_url());
 
@@ -201,6 +307,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
     let mut pending_checks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     let mut found_any = false;
+    let mut in_flight: Option<PaymentOp> = None;
     for poll_num in 1..=max_polls {
         tracing::info!(poll_num, cursor, "polling horizon");
         let found = poll_once(
@@ -211,6 +318,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
             &mut cursor,
             &cursor_key,
             &mut pending_checks,
+            &mut in_flight,
         )
         .await?;
         found_any = found_any || found;
@@ -233,6 +341,9 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
 // but a single merchant's transient Horizon trouble no longer takes any
 // other merchant's polling down with it — see watch_merchant_supervised.
 async fn watch_all(interval_secs: u64) -> Result<()> {
+    assert_network_ready()?;
+    // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
+    money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
     spawn_liveness_watchdog();
 
@@ -260,7 +371,17 @@ async fn watch_all(interval_secs: u64) -> Result<()> {
 
     loop {
         record_tick();
-        let active = store.find_active_merchants().await?;
+        // A transient refresh failure (e.g. a pool acquire timeout during a
+        // Postgres blip) must not tear down every merchant task: keep the
+        // current watchers as-is and retry on the next cycle.
+        let active = match store.find_active_merchants().await {
+            Ok(active) => active,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to refresh active merchant list — keeping existing watchers and retrying");
+                tokio::time::sleep(Duration::from_secs(MERCHANT_REFRESH_SECS)).await;
+                continue;
+            }
+        };
         let active_ids: HashSet<Uuid> = active.iter().map(|(id, _)| *id).collect();
 
         // A suspension takes effect within one refresh cycle, not a
@@ -333,27 +454,44 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
             }
         }
     };
-    if cursor == "now" {
-        match horizon.resolve_now_cursor(&merchant_address).await {
-            Ok(c) => {
-                cursor = c;
-                tracing::info!(merchant_id = %merchant_id, cursor, "resolved 'now' cursor to current head");
-                if let Err(err) = cursor_key.set(&store, &cursor).await {
-                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to persist initial cursor — will retry via next matched payment");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve 'now' cursor — will retry next poll");
-            }
-        }
-    }
-
     let mut pending_checks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut failures = OpFailureTracker::default();
+    let mut in_flight: Option<PaymentOp> = None;
 
     loop {
         record_tick();
+        match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks, &mut in_flight).await {
+    let horizon_ref = &horizon;
+    let address: &str = &merchant_address;
+    let store_ref = &store;
+    let cursor_key_ref = &cursor_key;
+
+    loop {
+        record_tick();
+        // Resolve 'now' inside the loop, not once before it: a failed resolve
+        // must be retried, and payments_since must never see the literal
+        // 'now' (Horizon would return only ops after this request, silently
+        // skipping anything that lands between polls).
+        if let Err(err) = advance_now_cursor(
+            &mut cursor,
+            move || horizon_ref.resolve_now_cursor(address),
+            move |c: String| async move { cursor_key_ref.set(store_ref, &c).await },
+        )
+        .await
+        {
+            tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve 'now' cursor — backing off and retrying; no poll until resolved");
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+
         match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks).await {
             Ok(_found) => {
+                // Liveness signal for the watchdog. Only on success: a
+                // merchant whose polls keep failing should look stale.
+                if let Err(err) = store.record_heartbeat_for_merchant(merchant_id).await {
+                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to record heartbeat");
+                }
+                failures.reset();
                 // watch-all runs indefinitely, unlike watch()'s bounded
                 // run which only ever drains this Vec once at the very
                 // end — pruning here every poll keeps it bounded to
@@ -363,11 +501,106 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
                 tokio::time::sleep(Duration::from_secs(interval_secs)).await;
             }
             Err(err) => {
+                // A failure attributable to one specific op is counted against
+                // that op; after MAX_CONSECUTIVE_OP_FAILURES it is recorded for
+                // review and skipped, so it can't wedge the cursor forever. A
+                // failure with no op in flight (e.g. the Horizon page fetch
+                // itself) is just backed off, as before.
+                if let Some(op) = in_flight.take() {
+                    let attempts = failures.record_failure(&op.paging_token);
+                    if attempts >= MAX_CONSECUTIVE_OP_FAILURES {
+                        let last_error = format!("{err:#}");
+                        match store.record_skipped_op(merchant_id, &op, attempts, &last_error).await {
+                            Ok(()) => {
+                                tracing::error!(
+                                    merchant_id = %merchant_id,
+                                    paging_token = %op.paging_token,
+                                    attempts,
+                                    error = %last_error,
+                                    "skipping op after repeated failures — recorded in reconciler_skipped_ops for review"
+                                );
+                                cursor = op.paging_token.clone();
+                                if let Err(err) = cursor_key.set(&store, &cursor).await {
+                                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to persist cursor past skipped op");
+                                }
+                                failures.reset();
+                                continue;
+                            }
+                            Err(record_err) => {
+                                tracing::error!(merchant_id = %merchant_id, error = %record_err, "failed to record skipped op — will retry");
+                            }
+                        }
+                    }
+                }
                 tracing::warn!(merchant_id = %merchant_id, error = %err, "poll failed — backing off and retrying; other merchants unaffected");
                 tokio::time::sleep(backoff).await;
             }
         }
     }
+}
+
+// Horizon's per-account feed mixes every asset-moving op. A payment counts
+// only if it lands in the merchant's account. Path payments (the payer
+// sends a different asset and the destination receives an exact amount)
+// report the destination leg in `to`/`amount`/`asset_*`, so they reuse the
+// same pipeline as a plain payment. Outgoing ops and non-payment ops
+// (create_account, account_merge, ...) are skipped.
+fn is_payment_to_merchant(op: &horizon::PaymentOp, merchant_address: &str) -> bool {
+    matches!(
+        op.op_type.as_str(),
+        "payment" | "path_payment_strict_send" | "path_payment_strict_receive"
+    ) && op.to.as_deref() == Some(merchant_address)
+// Consecutive failures on the same op before the supervisor gives up on it.
+// Low enough that a permanently bad op can't stall a merchant for long, high
+// enough that a few transient Horizon errors on one op don't skip a real payment.
+const MAX_CONSECUTIVE_OP_FAILURES: u32 = 5;
+
+// Counts consecutive failures on one paging token. A failure on a different
+// token restarts the count, and any successful poll clears it, so only an op
+// that keeps failing is ever skipped.
+#[derive(Default)]
+struct OpFailureTracker {
+    paging_token: Option<String>,
+    count: u32,
+}
+
+impl OpFailureTracker {
+    fn record_failure(&mut self, paging_token: &str) -> u32 {
+        if self.paging_token.as_deref() == Some(paging_token) {
+            self.count += 1;
+        } else {
+            self.paging_token = Some(paging_token.to_string());
+            self.count = 1;
+        }
+        self.count
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+// If `cursor` is still the literal 'now', replace it with the account's
+// current head via `resolve` and persist it via `persist`. Errors from
+// `resolve` propagate so the caller can back off and retry on the next
+// iteration with the cursor still 'now'. A persist failure is only logged:
+// the resolved cursor is already correct in memory, and poll_once persists
+// the cursor again on every matched payment anyway.
+async fn advance_now_cursor<R, RFut, P, PFut>(cursor: &mut String, resolve: R, persist: P) -> Result<()>
+where
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = Result<String>>,
+    P: FnOnce(String) -> PFut,
+    PFut: std::future::Future<Output = Result<()>>,
+{
+    if cursor.as_str() != "now" {
+        return Ok(());
+    }
+    let resolved = resolve().await?;
+    tracing::info!(cursor = %resolved, "resolved 'now' cursor to current head");
+    *cursor = resolved.clone();
+    if let Err(err) = persist(resolved).await {
+        tracing::warn!(error = %err, "failed to persist initial cursor — will retry via next matched payment");
+    }
+    Ok(())
 }
 
 // One polling pass for one merchant: fetch whatever's new since `cursor`,
@@ -376,6 +609,11 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
 // watch_merchant_supervised() (unbounded, one of many concurrent merchants)
 // share the exact same per-payment logic rather than maintaining two
 // copies of it.
+//
+// `in_flight` is set to the op being processed, so when a per-op failure
+// returns Err the caller knows which op to count it against. It is cleared
+// at the start of every poll, so a failure before any op (the page fetch)
+// leaves it None.
 async fn poll_once(
     horizon: &HorizonClient,
     store: &Store,
@@ -384,7 +622,9 @@ async fn poll_once(
     cursor: &mut String,
     cursor_key: &CursorKey,
     pending_checks: &mut Vec<tokio::task::JoinHandle<()>>,
+    in_flight: &mut Option<PaymentOp>,
 ) -> Result<bool> {
+    *in_flight = None;
     let ops = horizon.payments_since(merchant_address, cursor, 50).await?;
     let mut found_any = false;
 
@@ -396,7 +636,22 @@ async fn poll_once(
     let mut eurc_usdc_rate: Option<rust_decimal::Decimal> = None;
 
     for op in &ops {
+        if !is_payment_to_merchant(op, merchant_address) {
+        *in_flight = Some(op.clone());
         if op.op_type != "payment" {
+            *cursor = op.paging_token.clone();
+            // Persisted here too, not only after a matched payment: a batch
+            // of nothing but skipped ops would otherwise never advance the
+            // stored cursor, so the same ops are re-fetched after a restart.
+            cursor_key.set(store, cursor).await?;
+            continue;
+        }
+
+        // /accounts/{merchant}/payments also returns payments the merchant
+        // *sends* (e.g. a cash-out with an anchor-supplied id memo). Those
+        // must never be recorded as incoming payments.
+        if !is_incoming(op, merchant_address) {
+            tracing::debug!(paging_token = %op.paging_token, "skipping outgoing payment");
             *cursor = op.paging_token.clone();
             continue;
         }
@@ -421,19 +676,21 @@ async fn poll_once(
             )
         });
 
-        let Some(muxed_id) = muxed_id else {
-            tracing::warn!(paging_token = %op.paging_token, "payment carries no session memo or muxed destination — recording unmatched");
-            *cursor = op.paging_token.clone();
-            continue;
-        };
-
-        let muxed_id = match i64::try_from(muxed_id) {
-            Ok(id) => id,
-            Err(_) => {
-                tracing::warn!(paging_token = %op.paging_token, muxed_id, "muxed id exceeds the signed BIGINT range — recording unmatched");
-                *cursor = op.paging_token.clone();
-                continue;
+        // Money that arrived without a usable session id is still recorded:
+        // muxed_id stays NULL, the link lookup finds nothing, and the verdict
+        // below holds it as 'no_session' so the merchant and an admin can see it.
+        let muxed_id: Option<i64> = match muxed_id {
+            None => {
+                tracing::warn!(paging_token = %op.paging_token, "payment carries no session memo or muxed destination — recording as held (no_session)");
+                None
             }
+            Some(id) => match i64::try_from(id) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    tracing::warn!(paging_token = %op.paging_token, muxed_id = id, "muxed id exceeds the signed BIGINT range — recording as held (no_session)");
+                    None
+                }
+            },
         };
 
         let (asset_code, asset_issuer): (String, Option<String>) = match op.asset_type.as_deref() {
@@ -539,7 +796,10 @@ async fn poll_once(
         // a reason. A fee that was expected but absent is flagged, not held:
         // the merchant was paid in full.
         let raw_paid: rust_decimal::Decimal = raw_amount.parse().context("horizon returned a non-decimal payment amount")?;
-        let link = store.link_expectation(merchant.id, muxed_id).await?;
+        let link = match muxed_id {
+            Some(id) => store.link_expectation(merchant.id, id).await?,
+            None => None,
+        };
         let verdict_issuer = asset_issuer.as_deref();
         let verdict = verdict::assess(link.as_ref(), raw_paid, &asset_code, verdict_issuer);
 
@@ -554,7 +814,7 @@ async fn poll_once(
             } else if fee_paging_token.is_some() {
                 ("collected", None, fee_usdc)
             } else {
-                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor());
+                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor()?);
                 let owed_usd = match applied_rate {
                     Some(rate) => owed * rate,
                     None => owed,
@@ -564,7 +824,7 @@ async fn poll_once(
             };
         if verdict.status == "held" {
             tracing::warn!(
-                muxed_id,
+                muxed_id = ?muxed_id,
                 tx_hash = %op.transaction_hash,
                 reason = ?verdict.flag_reason,
                 "payment held for review: does not match its session's link"
@@ -595,7 +855,7 @@ async fn poll_once(
 
         if let Some(recorded) = recorded {
             tracing::info!(
-                muxed_id,
+                muxed_id = ?muxed_id,
                 merchant_id = %merchant.id,
                 payer = %payer,
                 raw_amount = %raw_amount,
@@ -611,7 +871,7 @@ async fn poll_once(
                 tracing::warn!(
                     payment_id = %recorded.id,
                     merchant_id = %merchant.id,
-                    muxed_id,
+                    muxed_id = ?muxed_id,
                     tx_hash = %op.transaction_hash,
                     "second payment to an already-paid session — recorded as held (duplicate_session) for review"
                 );
@@ -672,6 +932,7 @@ async fn poll_once(
         cursor_key.set(store, cursor).await?;
     }
 
+    *in_flight = None;
     Ok(found_any)
 }
 
@@ -690,6 +951,131 @@ async fn await_pending_checks(pending_checks: Vec<tokio::task::JoinHandle<()>>) 
     }
 }
 
+// A payment op is incoming only if its destination is the watched merchant.
+// Horizon's `to` is always the base account (muxed form is in `to_muxed`),
+// so comparing it to the merchant's G-address is sufficient.
+fn is_incoming(op: &horizon::PaymentOp, merchant_address: &str) -> bool {
+    op.to.as_deref() == Some(merchant_address)
+}
+
+#[cfg(test)]
+mod incoming_direction_tests {
+    use super::{horizon::PaymentOp, is_incoming};
+
+    const MERCHANT: &str = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
+    const OTHER: &str = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
+
+    fn payment(from: &str, to: &str) -> PaymentOp {
+        let body = format!(
+            r#"{{"id":"1","paging_token":"1","type":"payment","transaction_hash":"deadbeef","from":"{from}","to":"{to}","amount":"1.0000000","asset_type":"native"}}"#
+        );
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[test]
+    fn payment_to_merchant_is_incoming() {
+        assert!(is_incoming(&payment(OTHER, MERCHANT), MERCHANT));
+    }
+
+    #[test]
+    fn payment_from_merchant_to_other_is_outgoing() {
+        assert!(!is_incoming(&payment(MERCHANT, OTHER), MERCHANT));
+    }
+
+    #[test]
+    fn self_payment_counts_as_incoming() {
+        // Funds land on the merchant's own account, so it is recorded as
+        // incoming, same as any other payment whose destination is the merchant.
+        assert!(is_incoming(&payment(MERCHANT, MERCHANT), MERCHANT));
+    }
+}
+
+#[cfg(test)]
+mod op_failure_tests {
+    use super::{OpFailureTracker, MAX_CONSECUTIVE_OP_FAILURES};
+
+    #[test]
+    fn repeated_failures_on_one_op_count_up_to_the_threshold() {
+        let mut tracker = OpFailureTracker::default();
+        for expected in 1..=MAX_CONSECUTIVE_OP_FAILURES {
+            assert_eq!(tracker.record_failure("op-a"), expected);
+        }
+    }
+
+    #[test]
+    fn a_failure_on_a_different_op_does_not_share_the_counter() {
+        let mut tracker = OpFailureTracker::default();
+        tracker.record_failure("op-a");
+        tracker.record_failure("op-a");
+        assert_eq!(tracker.record_failure("op-b"), 1);
+        assert_eq!(tracker.record_failure("op-a"), 1);
+    }
+
+    #[test]
+    fn a_successful_poll_clears_the_count_so_transient_failures_skip_nothing() {
+        let mut tracker = OpFailureTracker::default();
+        for _ in 0..MAX_CONSECUTIVE_OP_FAILURES - 1 {
+            tracker.record_failure("op-a");
+        }
+        tracker.reset();
+        assert_eq!(tracker.record_failure("op-a"), 1);
+mod now_cursor_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    // Reproduces issue #518: Horizon fails once during the initial 'now'
+    // resolve. The cursor must not stay 'now' — the next attempt has to
+    // resolve it and persist the numeric head.
+    #[tokio::test]
+    async fn transient_resolve_failure_then_success_persists_a_numeric_cursor() {
+        let mut cursor = "now".to_string();
+        let attempts = Cell::new(0u32);
+        let persisted = RefCell::new(Vec::<String>::new());
+
+        let resolve = || async {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                bail!("horizon unreachable");
+            }
+            Ok("123456".to_string())
+        };
+        let persist = |c: String| async {
+            persisted.borrow_mut().push(c);
+            Ok(())
+        };
+
+        // First loop iteration: resolve fails, caller backs off and retries.
+        assert!(advance_now_cursor(&mut cursor, resolve, persist).await.is_err());
+        assert_eq!(cursor, "now", "a failed resolve must leave the cursor as 'now' so it is retried");
+        assert!(persisted.borrow().is_empty());
+
+        // Next iteration: resolve succeeds.
+        let resolve = || async {
+            attempts.set(attempts.get() + 1);
+            Ok("123456".to_string())
+        };
+        let persist = |c: String| async {
+            persisted.borrow_mut().push(c);
+            Ok(())
+        };
+        advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
+
+        assert_eq!(cursor, "123456");
+        assert_eq!(*persisted.borrow(), vec!["123456".to_string()]);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    // Once the cursor is numeric, resolve must never run again.
+    #[tokio::test]
+    async fn numeric_cursor_is_left_alone_without_resolving() {
+        let mut cursor = "42".to_string();
+        let resolve = || async { panic!("resolve must not be called for a numeric cursor") };
+        let persist = |_c: String| async { panic!("persist must not be called for a numeric cursor") };
+        advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
+        assert_eq!(cursor, "42");
+    }
+}
+
 #[cfg(test)]
 mod shared_config_tests {
     use super::{EURC_TESTNET_ISSUER, USDC_TESTNET_ISSUER};
@@ -702,5 +1088,86 @@ mod shared_config_tests {
             serde_json::from_str(include_str!("../../src/common/stellar-assets.json")).unwrap();
         assert_eq!(shared["testnet"]["USDC"], USDC_TESTNET_ISSUER);
         assert_eq!(shared["testnet"]["EURC"], EURC_TESTNET_ISSUER);
+    }
+}
+
+#[cfg(test)]
+mod network_guard_tests {
+    use super::{assert_network_ready_with, MAINNET_REQUIRED_VARS};
+    use std::collections::HashMap;
+
+    const VALID_ACCOUNT: &str = "GAEMG5TVLEIQYCY3XB4EJT742DIE3FQO53RSESSYJQUZIWZOJQIZATJS";
+    const VALID_CONTRACT: &str = "CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY";
+
+    fn complete_mainnet_env() -> HashMap<String, String> {
+        HashMap::from([
+            ("STELLAR_NETWORK".to_string(), "mainnet".to_string()),
+            ("HORIZON_URL".to_string(), "https://horizon.stellar.org".to_string()),
+            ("SOROBAN_RPC_URL".to_string(), "https://mainnet.sorobanrpc.com".to_string()),
+            ("USDC_ISSUER".to_string(), VALID_ACCOUNT.to_string()),
+            ("EURC_ISSUER".to_string(), VALID_ACCOUNT.to_string()),
+            ("COMPLIANCE_CONTRACT_ID".to_string(), VALID_CONTRACT.to_string()),
+            ("DEPLOYER_ADDRESS".to_string(), VALID_ACCOUNT.to_string()),
+        ])
+    }
+
+    #[test]
+    fn testnet_and_unset_allow_missing_vars() {
+        assert!(assert_network_ready_with(&HashMap::new()).is_ok());
+
+        let testnet_env = HashMap::from([
+            ("STELLAR_NETWORK".to_string(), "testnet".to_string()),
+        ]);
+        assert!(assert_network_ready_with(&testnet_env).is_ok());
+    }
+
+    #[test]
+    fn mainnet_with_all_required_vars_passes() {
+        let env = complete_mainnet_env();
+        assert!(assert_network_ready_with(&env).is_ok());
+    }
+
+    #[test]
+    fn mainnet_fails_when_any_required_var_is_missing_or_empty() {
+        for var in MAINNET_REQUIRED_VARS {
+            let mut missing_env = complete_mainnet_env();
+            missing_env.remove(*var);
+            let err = assert_network_ready_with(&missing_env)
+                .expect_err(&format!("expected error when {var} is missing"));
+            assert!(
+                err.to_string().contains(var),
+                "error {err:?} should name missing variable {var}"
+            );
+
+            let mut empty_env = complete_mainnet_env();
+            empty_env.insert((*var).to_string(), "   ".to_string());
+            let err = assert_network_ready_with(&empty_env)
+                .expect_err(&format!("expected error when {var} is empty"));
+            assert!(
+                err.to_string().contains(var),
+                "error {err:?} should name empty variable {var}"
+            );
+        }
+    }
+
+    #[test]
+    fn mainnet_fails_when_any_strkey_is_malformed_or_wrong_kind() {
+        for (var, bad_val) in [
+            ("USDC_ISSUER", "not-a-strkey"),
+            ("USDC_ISSUER", VALID_CONTRACT),
+            ("EURC_ISSUER", "not-a-strkey"),
+            ("DEPLOYER_ADDRESS", VALID_CONTRACT),
+            ("COMPLIANCE_CONTRACT_ID", "not-a-strkey"),
+            ("COMPLIANCE_CONTRACT_ID", VALID_ACCOUNT),
+        ] {
+            let mut env = complete_mainnet_env();
+            env.insert(var.to_string(), bad_val.to_string());
+            let err = assert_network_ready_with(&env)
+                .expect_err(&format!("expected error for malformed {var}={bad_val}"));
+            assert!(
+                err.to_string().contains(var),
+                "error {err:?} should name invalid variable {var}"
+            );
+        }
     }
 }

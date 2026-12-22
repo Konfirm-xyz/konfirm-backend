@@ -1,26 +1,21 @@
-import { BadRequestException, PipeTransform } from '@nestjs/common';
-import { z } from 'zod';
+import {
+  ArgumentMetadata,
+  BadRequestException,
+  Injectable,
+  PipeTransform,
+} from '@nestjs/common';
+import { ZodType } from 'zod';
 
-// Zod validation at every API boundary — the master-prompt invariant, not
-// class-validator decorator ceremony. One reusable pipe, one schema per
-// endpoint.
-//
-// `BadRequestException(result.error.flatten())` used to be passed a plain
-// object (`{ formErrors, fieldErrors }`) instead of a string. Nest's
-// HttpException uses a non-string response body as-is rather than wrapping
-// it, so the resulting response had no `message` field at all -- every
-// validation failure through this pipe (signup's stellar_base_address among
-// them) came back as `{ statusCode: 400, formErrors: [...], fieldErrors:
-// {...} }` with `res.body.message` silently `undefined`. A second,
-// never-wired-in pipe (src/common/zod-validation.pipe.ts, added by #49 for
-// admin pagination params but never imported anywhere) already had the
-// correct shape; this inlines that same readable-message logic into the
-// pipe every controller in this app actually imports, rather than leaving
-// a second copy to drift again.
+/**
+ * Validates an incoming value against a Zod schema and returns the parsed
+ * (and coerced) result. Throws a 400 BadRequestException with a readable
+ * message when validation fails, so raw driver errors never surface as 500s.
+ */
+@Injectable()
 export class ZodValidationPipe implements PipeTransform {
-  constructor(private schema: z.ZodType) {}
+  constructor(private readonly schema: ZodType) {}
 
-  transform(value: unknown) {
+  transform(value: unknown, _metadata?: ArgumentMetadata): unknown {
     const result = this.schema.safeParse(value);
     if (!result.success) {
       const message = result.error.issues

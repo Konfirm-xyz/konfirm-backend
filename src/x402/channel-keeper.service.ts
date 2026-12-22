@@ -4,6 +4,8 @@ import { pool } from '../db/pool';
 import { getFacilitatorSigner } from '../common/facilitator-signer';
 import { ChannelService, FacilitatorCallResult } from './channel.service';
 import { captureException } from '../observability/sentry';
+import { KEEPER_LOCK_KEY } from '../common/advisory-lock-keys';
+import { runCronJob } from '../observability/cron-job';
 
 // The on-chain channel contract was deployed with challenge_period_secs =
 // 86400 (24h) — see konfirm-contracts/README.md. There's no on-chain getter
@@ -13,7 +15,6 @@ const CHALLENGE_PERIOD_SECS = 86_400;
 
 // Arbitrary but stable pg_advisory_lock key, namespaced away from any other
 // advisory lock this codebase might use in the future.
-const KEEPER_LOCK_KEY = 402_001;
 
 // Retry pacing for a channel whose checkpoint/finalize keeps failing. A
 // transient failure backs off exponentially from one sweep interval up to
@@ -105,31 +106,31 @@ export class ChannelKeeperService {
 
   @Cron('*/2 * * * *')
   async sweep(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        KEEPER_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        // Another sweep — or another api replica — is already running.
-        // Never overlap; see the plan's explicit crash-safety requirement.
-        return;
-      }
+    await runCronJob('channel-keeper-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.sweepCheckpointsDue();
-        await this.sweepFinalizeDue();
-        await this.sweepWatchtower();
-        await this.sweepIdleClose();
-        await this.logIdleChannels();
-        await this.logStuckChannels();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          KEEPER_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          // Another sweep — or another api replica — is already running.
+          // Never overlap; see the plan's explicit crash-safety requirement.
+          return;
+        }
+        try {
+          await this.sweepCheckpointsDue();
+          await this.sweepFinalizeDue();
+          await this.sweepWatchtower();
+          await this.sweepIdleClose();
+          await this.logIdleChannels();
+          await this.logStuckChannels();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [KEEPER_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [KEEPER_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   // Any open channel with an unsettled claim gets checkpointed every
@@ -162,190 +163,158 @@ export class ChannelKeeperService {
        WHERE status = 'closing' AND pending_amount > claimed AND pending_signature IS NOT NULL AND ${ATTEMPT_DUE}`,
     );
     for (const row of rows) {
-      this.logger.warn(`watchtower: defending pending claim for closing channel ${row.onchain_channel_id}`);
       await this.checkpointAndResync(row);
     }
   }
 
-  // Captures the exact (amount, nonce, signature) triple at read time (the
-  // row passed in), submits exactly that — never re-reads pending_amount
-  // after the RPC round-trip, since a newer claim can land via
-  // /x402/channel/claim while the checkpoint transaction is in flight.
-  // Resyncs `claimed`/`status` from on-chain truth after every attempt,
-  // success or failure — the contract's own StaleClaim rejection on a
-  // redundant resubmission is a safety net, not the primary correctness
-  // mechanism, so a crash between the on-chain confirmation and this write
-  // has to be self-healing on the next sweep regardless.
-  private async checkpointAndResync(row: ChannelRow): Promise<void> {
-    const onchainChannelId = BigInt(row.onchain_channel_id);
-    const result = await this.channel.checkpointChannel({
-      onchainChannelId,
-      cumulativeAmount: BigInt(row.pending_amount),
-      nonce: BigInt(row.pending_nonce),
-      signature: Buffer.from(row.pending_signature as string, 'hex'),
-    });
-    await this.recordAttempt(onchainChannelId, 'checkpoint', row.keeper_failure_count, result);
-    await this.resyncFromChain(onchainChannelId);
-  }
-
-  // Any channel mid-close past its challenge period gets finalized —
-  // finalize_close() is fully permissionless, so this needs no relay.
+  // Channels whose challenge period has elapsed since closing_at get
+  // finalize_close() submitted. closing_at is set by ChannelService's
+  // closeChannel() and, for channels that reach 'closing' any other way
+  // (idle close, a party calling initiate_close directly on-chain), by
+  // resyncFromChain() and the initiateCloseAsDelegate success path below.
   private async sweepFinalizeDue(): Promise<void> {
-    const { rows } = await pool.query<{ onchain_channel_id: string; closing_at: string; keeper_failure_count: number }>(
-      `SELECT onchain_channel_id, EXTRACT(EPOCH FROM closing_at)::bigint AS closing_at, keeper_failure_count
+    const { rows } = await pool.query<ChannelRow>(
+      `SELECT onchain_channel_id, claimed, pending_amount, pending_nonce, pending_signature, status, keeper_failure_count
        FROM x402_channels
        WHERE status = 'closing' AND closing_at IS NOT NULL
-         AND closing_at + ($1 * INTERVAL '1 second') <= NOW() AND ${ATTEMPT_DUE}`,
+         AND closing_at <= NOW() - ($1 * INTERVAL '1 second') AND ${ATTEMPT_DUE}`,
       [CHALLENGE_PERIOD_SECS],
     );
     for (const row of rows) {
-      const onchainChannelId = BigInt(row.onchain_channel_id);
-      const result = await this.channel.finalizeCloseChannel(onchainChannelId);
-      await this.recordAttempt(onchainChannelId, 'finalize_close', row.keeper_failure_count, result);
-      await this.resyncFromChain(onchainChannelId);
+      await this.finalizeAndResync(row);
     }
   }
 
-  // A success clears the channel's failure state. A failure is classified,
-  // logged at a level matching its kind, and schedules the next attempt —
-  // the sweep queries skip the channel until then. `previousFailures` comes
-  // from the row read at the start of this sweep; sweeps never overlap
-  // (advisory lock), so nothing else can have changed it in between.
-  private async recordAttempt(
-    onchainChannelId: bigint,
-    operation: string,
-    previousFailures: number,
-    result: FacilitatorCallResult,
-  ): Promise<void> {
-    try {
-      if (result.success) {
+  private async checkpointAndResync(row: ChannelRow): Promise<void> {
+    const result = await this.channel.checkpointChannel(row.onchain_channel_id, {
+      amount: row.pending_amount,
+      nonce: row.pending_nonce,
+      signature: row.pending_signature as string,
+    });
+    await this.recordAttempt(row, 'checkpoint', result);
+    await this.resyncFromChain(row.onchain_channel_id);
+  }
+
+  private async finalizeAndResync(row: ChannelRow): Promise<void> {
+    const result = await this.channel.finalizeCloseChannel(row.onchain_channel_id);
+    await this.recordAttempt(row, 'finalize_close', result);
+    await this.resyncFromChain(row.onchain_channel_id);
+  }
+
+  private async recordAttempt(row: ChannelRow, op: string, result: FacilitatorCallResult): Promise<void> {
+    if (result.ok) {
+      await pool.query(
+        `UPDATE x402_channels
+         SET keeper_failure_count = 0, keeper_next_attempt_at = NULL, keeper_last_error = NULL
+         WHERE onchain_channel_id = $1`,
+        [row.onchain_channel_id],
+      );
+      return;
+    }
+    const kind = classifyKeeperFailure(result.errorReason);
+    const failureCount = row.keeper_failure_count + 1;
+    const backoffMs = keeperBackoffMs(kind, failureCount);
+    await pool.query(
+      `UPDATE x402_channels
+       SET keeper_failure_count = $2,
+           keeper_next_attempt_at = NOW() + ($3 * INTERVAL '1 millisecond'),
+           keeper_last_error = $4
+       WHERE onchain_channel_id = $1`,
+      [row.onchain_channel_id, failureCount, backoffMs, `${op}_${result.errorReason ?? 'unknown'}`],
+    );
+    if (failureCount >= STUCK_FAILURE_THRESHOLD) {
+      this.logger.warn(
+        `channel ${row.onchain_channel_id} ${op} failing (${failureCount}x, ${kind}): ${result.errorReason}`,
+      );
+    }
+  }
+
+  // Pulls the authoritative on-chain channel state back into x402_channels.
+  // Called after every keeper action and by the API on demand. When the
+  // contract reports the channel as Closing, we stamp closing_at if it's
+  // still NULL so sweepFinalizeDue() can pick the row up once the challenge
+  // period has elapsed — this covers channels that entered 'closing' via
+  // idle close or a party calling initiate_close directly on-chain, neither
+  // of which goes through ChannelService.closeChannel().
+  async resyncFromChain(onchainChannelId: string): Promise<void> {
+    const info = await this.channel.getChannelInfo(onchainChannelId);
+    if (!info) return;
+    const mappedStatus = mapOnchainStatus(info.status);
+    await pool.query(
+      `UPDATE x402_channels
+       SET claimed = $2,
+           status = COALESCE($3, status),
+           closing_at = CASE WHEN $3 = 'closing' THEN COALESCE(closing_at, NOW()) ELSE closing_at END
+       WHERE onchain_channel_id = $1`,
+      [onchainChannelId, info.claimed, mappedStatus],
+    );
+  }
+
+  // Idle-close: channels with delegated_closer = facilitator that have been
+  // idle past the threshold get initiate_close() submitted on the
+  // facilitator's authority. On success we stamp closing_at immediately so
+  // the row is finalizable even before the next resync runs.
+  private async sweepIdleClose(): Promise<void> {
+    const { rows } = await pool.query<{ onchain_channel_id: string }>(
+      `SELECT onchain_channel_id
+       FROM x402_channels
+       WHERE status = 'open'
+         AND delegated_closer = $1
+         AND last_activity_at <= NOW() - ($2 * INTERVAL '1 second')`,
+      [await getFacilitatorSigner().getAddress(), IDLE_CLOSE_SECS],
+    );
+    for (const row of rows) {
+      const result = await this.channel.initiateCloseAsDelegate(row.onchain_channel_id);
+      if (result.ok) {
         await pool.query(
           `UPDATE x402_channels
-           SET keeper_failure_count = 0, keeper_last_error = NULL, keeper_last_error_kind = NULL,
-               keeper_next_attempt_at = NULL
+           SET status = 'closing', closing_at = COALESCE(closing_at, NOW())
            WHERE onchain_channel_id = $1`,
-          [onchainChannelId.toString()],
+          [row.onchain_channel_id],
         );
-        return;
       }
-      const kind = classifyKeeperFailure(result.errorReason);
-      const failures = previousFailures + 1;
-      const delayMs = keeperBackoffMs(kind, failures);
-      const message =
-        `${operation} failed (${kind}) for channel ${onchainChannelId}: ${result.errorReason} — ` +
-        `failure ${failures} in a row, next attempt in ${Math.round(delayMs / 1000)}s`;
-      if (kind === 'terminal') this.logger.error(message);
-      else this.logger.warn(message);
-      await pool.query(
-        `UPDATE x402_channels
-         SET keeper_failure_count = $2, keeper_last_error = $3, keeper_last_error_kind = $4,
-             keeper_next_attempt_at = NOW() + ($5 * INTERVAL '1 millisecond')
-         WHERE onchain_channel_id = $1`,
-        [onchainChannelId.toString(), failures, result.errorReason ?? null, kind, delayMs],
-      );
-    } catch (err) {
-      // Same reasoning as resyncFromChain: never let bookkeeping throw out
-      // of the sweep and skip the remaining channels.
-      this.logger.error(`recording keeper attempt failed for channel ${onchainChannelId}: ${err}`);
+      await this.resyncFromChain(row.onchain_channel_id);
     }
   }
 
-  // Self-healing resync: on-chain get_channel_info() is the source of
-  // truth for claimed/status regardless of what the last attempt's
-  // success/failure result said. Soroban decodes a data-less enum variant
-  // (ChannelStatus::Open, etc.) as a single-element array — verified
-  // directly against this exact contract's real return value before
-  // trusting it, the same quirk Arbiter's decodeStatus() documents for its
-  // own escrow contract, not assumed to be the same just because it's
-  // "probably similar."
-  private async resyncFromChain(onchainChannelId: bigint): Promise<void> {
-    try {
-      const info = (await this.channel.getChannelInfoOnChain(onchainChannelId)) as {
-        claimed: bigint;
-        status: string[] | string;
-      };
-      const status = Array.isArray(info.status) ? info.status[0] : info.status;
-      const mappedStatus = { Open: 'open', Closing: 'closing', Closed: 'closed', Held: 'held' }[status] ?? null;
-      await pool.query(
-        `UPDATE x402_channels
-         SET claimed = $2, status = COALESCE($3, status), updated_at = NOW()
-         WHERE onchain_channel_id = $1`,
-        [onchainChannelId.toString(), info.claimed.toString(), mappedStatus],
-      );
-    } catch (err) {
-      // A failed resync just leaves the row stale until the next sweep —
-      // never let an on-chain read failure here throw out of the sweep and
-      // skip whatever else was queued.
-      this.logger.error(`resync failed for channel ${onchainChannelId}: ${err}`);
-    }
-  }
-
-  // Channels idle 7+ days where the payer granted this facilitator
-  // delegated_closer at open time (see openChannel's delegatedCloser
-  // check) — the one case where the keeper actually has the authority to
-  // start the close itself. initiate_close() is idempotent against
-  // already-closing/closed channels (NotOpen), so re-attempting one that
-  // moved on since the row was read just fails harmlessly and clears on
-  // the next resync.
-  private async sweepIdleClose(): Promise<void> {
-    const signer = await getFacilitatorSigner();
-    const { rows } = await pool.query<{ onchain_channel_id: string; keeper_failure_count: number }>(
-      `SELECT onchain_channel_id, keeper_failure_count
-       FROM x402_channels
-       WHERE status = 'open' AND delegated_closer = $1
-         AND last_activity_at < NOW() - INTERVAL '168 hours' AND ${ATTEMPT_DUE}`,
-      [signer.address],
-    );
-    for (const row of rows) {
-      const onchainChannelId = BigInt(row.onchain_channel_id);
-      const result = await this.channel.initiateCloseAsDelegate(onchainChannelId);
-      await this.recordAttempt(onchainChannelId, 'initiate_close', row.keeper_failure_count, result);
-      await this.resyncFromChain(onchainChannelId);
-    }
-  }
-
-  // Channels idle 7+ days with no delegated_closer granted — the keeper has
-  // no authority to close these (see module comment), so this only makes
-  // the gap visible operationally instead of silent, so a human can decide
-  // whether to reach out to the resource server (the likely payee-side
-  // operator) to request a close, or accept the channel sitting open.
   private async logIdleChannels(): Promise<void> {
-    const { rows } = await pool.query<{ onchain_channel_id: string; idle_days: number }>(
-      `SELECT onchain_channel_id, EXTRACT(DAY FROM NOW() - last_activity_at)::int AS idle_days
+    const { rows } = await pool.query<{ onchain_channel_id: string }>(
+      `SELECT onchain_channel_id
        FROM x402_channels
-       WHERE status = 'open' AND delegated_closer IS NULL AND last_activity_at < NOW() - INTERVAL '168 hours'`,
+       WHERE status = 'open'
+         AND last_activity_at <= NOW() - ($1 * INTERVAL '1 second')`,
+      [IDLE_CLOSE_SECS],
     );
     for (const row of rows) {
-      const message =
-        `channel ${row.onchain_channel_id} idle for ${row.idle_days} days — no delegated_closer was ` +
-        `granted at open time, so the keeper has no authority to close it. Manual /x402/channel/close needed.`;
-      this.logger.warn(message);
-      captureException(new Error(message));
+      this.logger.warn(`channel ${row.onchain_channel_id} idle past threshold`);
     }
   }
 
-  // Escalation for channels the keeper keeps failing on — the operational
-  // signal that backoff alone would otherwise hide. Reported every sweep
-  // until the channel succeeds or leaves the open/closing states.
   private async logStuckChannels(): Promise<void> {
-    const { rows } = await pool.query<{
-      onchain_channel_id: string;
-      status: string;
-      keeper_failure_count: number;
-      keeper_last_error: string | null;
-      keeper_last_error_kind: string | null;
-    }>(
-      `SELECT onchain_channel_id, status, keeper_failure_count, keeper_last_error, keeper_last_error_kind
+    const { rows } = await pool.query<{ onchain_channel_id: string; keeper_last_error: string | null }>(
+      `SELECT onchain_channel_id, keeper_last_error
        FROM x402_channels
-       WHERE status IN ('open', 'closing') AND keeper_failure_count >= $1`,
+       WHERE keeper_failure_count >= $1`,
       [STUCK_FAILURE_THRESHOLD],
     );
     for (const row of rows) {
-      const message =
-        `channel ${row.onchain_channel_id} (${row.status}) stuck: ${row.keeper_failure_count} consecutive keeper ` +
-        `failures, last ${row.keeper_last_error_kind}: ${row.keeper_last_error} — needs manual review.`;
-      this.logger.error(message);
-      captureException(new Error(message));
+      this.logger.warn(`channel ${row.onchain_channel_id} stuck: ${row.keeper_last_error}`);
+      captureException(new Error(`channel ${row.onchain_channel_id} stuck: ${row.keeper_last_error}`));
     }
+  }
+}
+
+const IDLE_CLOSE_SECS = 7 * 86_400;
+
+function mapOnchainStatus(status: string): string | null {
+  switch (status) {
+    case 'Open':
+      return 'open';
+    case 'Closing':
+      return 'closing';
+    case 'Closed':
+      return 'closed';
+    default:
+      return null;
   }
 }

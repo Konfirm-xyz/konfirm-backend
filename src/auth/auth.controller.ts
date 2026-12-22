@@ -1,4 +1,4 @@
-import { BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpCode, Logger, Param, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpCode, Logger, Param, ParseUUIDPipe, Patch, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiCookieAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
@@ -259,7 +259,7 @@ export class AuthController {
   @UseGuards(AuthGuard)
   @ApiCookieAuth('merchant-session')
   @ApiOperation({ summary: 'List my referrals', description: 'Returns referral records attributed to the current merchant.' })
-  @ApiResponse({ status: 200, description: 'Array of referral records.' })
+  @ApiResponse({ status: 200, description: 'Referral code, promo info and referrals. Each referral has name, created_at, activated and a masked email (e.g. a***@example.com); raw emails are never returned.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   myReferrals(@Req() req: AuthedRequest) {
     return this.auth.myReferrals(req.merchant.id);
@@ -385,12 +385,37 @@ export class AuthController {
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   @ApiResponse({ status: 403, description: 'Only owners can remove members.' })
   @ApiResponse({ status: 404, description: 'Member not found.' })
-  async removeTeamMember(@Param('id') memberId: string, @Req() req: AuthedRequest) {
+  async removeTeamMember(@Param('id', new ParseUUIDPipe()) memberId: string, @Req() req: AuthedRequest) {
     const actingMemberId = req.merchant.member_id;
     if (!actingMemberId) {
       throw new BadRequestException('bootstrap your team owner row first via POST /auth/team/bootstrap-owner before managing members');
     }
     await this.team.removeMember(actingMemberId, req.merchant.id, memberId);
+    return { ok: true };
+  }
+
+  @Delete('team/invites/:id')
+  @HttpCode(200)
+  @UseGuards(AuthGuard)
+  @ApiCookieAuth('merchant-session')
+  @ApiOperation({
+    summary: 'Revoke a pending team invite',
+    description:
+      'Only owners can revoke. The invite link stops working immediately; ' +
+      'accepting it afterwards fails the same way an expired invite does.',
+  })
+  @ApiParam({ name: 'id', description: 'member_invites UUID', type: 'string' })
+  @ApiResponse({ status: 200, description: 'Invite revoked. Returns { ok: true }.' })
+  @ApiResponse({ status: 400, description: 'Bootstrap owner row required first.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 403, description: 'Only owners can revoke invites.' })
+  @ApiResponse({ status: 404, description: 'Invite not found, already accepted, revoked, or expired.' })
+  async revokeTeamInvite(@Param('id') inviteId: string, @Req() req: AuthedRequest) {
+    const actingMemberId = req.merchant.member_id;
+    if (!actingMemberId) {
+      throw new BadRequestException('bootstrap your team owner row first via POST /auth/team/bootstrap-owner before managing invites');
+    }
+    await this.team.revokeInvite(actingMemberId, req.merchant.id, inviteId);
     return { ok: true };
   }
 

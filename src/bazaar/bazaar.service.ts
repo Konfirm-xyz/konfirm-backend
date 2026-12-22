@@ -28,6 +28,20 @@ interface ListingRow {
 export const BAZAAR_MAX_PENDING = 100;
 export const BAZAAR_MAX_PER_DAY = 50;
 
+/**
+ * Canonicalize listing URLs so equivalent variants (host case, default :443
+ * port, trailing path slashes, fragments) collide in duplicate checks and are
+ * stored in a single canonical form.
+ */
+export function normalizeListingUrl(raw: string): string {
+  const parsed = new URL(raw);
+  parsed.hash = '';
+  if (parsed.pathname.length > 1) {
+    parsed.pathname = parsed.pathname.replace(/\/+$/, '') || '/';
+  }
+  return parsed.toString();
+}
+
 @Injectable()
 export class BazaarService {
   // The public submission endpoint — anyone can propose a listing, but it
@@ -42,11 +56,15 @@ export class BazaarService {
   // createSettlement). The partial unique index on pending URLs is the
   // DB-level backstop.
   async submit(input: SubmitListingInput) {
+    const normalizedInput: SubmitListingInput = {
+      ...input,
+      url: normalizeListingUrl(input.url),
+    };
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
-      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`bazaar-listing:${input.url}`]);
-      const row = await this.insertWithinCaps(client, input);
+      await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`bazaar-listing:${normalizedInput.url}`]);
+      const row = await this.insertWithinCaps(client, normalizedInput);
       await client.query('COMMIT');
       return row;
     } catch (err) {

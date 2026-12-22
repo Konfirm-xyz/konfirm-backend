@@ -9,9 +9,9 @@ import { AdminActionsService } from './admin-actions.service';
 import { AdminTreasurySettlementsService } from './admin-treasury-settlements.service';
 
 // Deliberately a separate controller/route group from AdminController
-// (admin.controller.ts) rather than added to it -- see backend#217 and
-// docs/VERIFY.md: that file does not currently compile, and new work
-// should not depend on it until it's fixed.
+// (admin.controller.ts) rather than added to it: every route here needs the
+// class-level @AdminRoles('superadmin') restriction, which the general admin
+// controller does not apply.
 //
 // Every propose_settlement/approve_settlement/execute_settlement call
 // requires require_signer -- a real treasury signer's own key. This
@@ -97,6 +97,7 @@ export class AdminTreasurySettlementsController {
       'Never trusts a claimed amount/merchant/status, only what get_settlement actually returns.',
   })
   @ApiParam({ name: 'id', description: 'on-chain settlement id', type: 'string' })
+  @ApiResponse({ status: 404, description: 'No such settlement on-chain.' })
   @ApiResponse({ status: 200, description: 'The freshly-synced settlement record.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async sync(@Param('id') id: string, @Req() req: AuthedAdminRequest) {

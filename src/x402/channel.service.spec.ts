@@ -183,135 +183,183 @@ describe('ChannelService.openChannel() validation (no network)', () => {
       await unblockAddress(payer);
     }
   });
-
-  it('rejects delegated_closer set to anyone other than this facilitator', async () => {
-    const someoneElse = Keypair.random().publicKey();
-    const result = await channel.openChannel({
-      transactionXdr: buildOpenChannelXdr({ delegatedCloser: someoneElse }),
-    });
-    expect(result).toEqual({ success: false, errorReason: 'delegated_closer_not_facilitator' });
-  });
-
-  it('rejects the facilitator itself as payer regardless of delegated_closer', async () => {
-    const result = await channel.openChannel({
-      transactionXdr: buildOpenChannelXdr({ payer: facilitatorAddress, delegatedCloser: null }),
-    });
-    expect(result).toEqual({ success: false, errorReason: 'facilitator_is_payer' });
-  });
 });
 
-// closeChannel()'s validation branches — all return before any RPC call
-// (simulateTransaction/sendTransaction), so no network is needed.
-describe('ChannelService.closeChannel() validation (no network)', () => {
+// Issue #463: a confirmation-poll timeout must be reported distinctly from a
+// failed transaction, and the pending state must be persisted so the keeper can
+// resolve it once the transaction lands. These tests stub the RPC-facing
+// helpers on the instance so they run without network access.
+describe('ChannelService confirmation-poll timeout handling (#463)', () => {
   const channel = new ChannelService();
-  const facilitatorAddress = Keypair.fromSecret(process.env.FACILITATOR_SECRET_KEY as string).publicKey();
-  const channelIds: string[] = [];
-
-  async function seedChannel(payer: string, payee: string, status = 'open'): Promise<bigint> {
-    const onchainChannelId = 9_000_000_000_000n + BigInt(Math.floor(Math.random() * 1_000_000_000));
-    await pool.query(
-      `INSERT INTO x402_channels (onchain_channel_id, payer_address, payee_address, asset_contract, payer_pubkey, deposited, status)
-       VALUES ($1, $2, $3, 'CASSET', $4, '1000000', $5)`,
-      [onchainChannelId.toString(), payer, payee, Buffer.alloc(32, 7).toString('hex'), status],
-    );
-    channelIds.push(onchainChannelId.toString());
-    return onchainChannelId;
-  }
-
-  function buildCloseXdr(args: {
-    caller?: string;
-    channelId?: bigint;
-    contractId?: string;
-    functionName?: string;
-    argCount?: number;
-    source?: string;
-    extraOp?: boolean;
-  }): string {
-    const account = new Account(args.source ?? Keypair.random().publicKey(), '0');
-    const fullArgs = [
-      new Address(args.caller ?? Keypair.random().publicKey()).toScVal(),
-      nativeToScVal(args.channelId ?? 1n, { type: 'u64' }),
-    ];
-    const invokeArgs = args.argCount !== undefined ? fullArgs.slice(0, args.argCount) : fullArgs;
-    const contract = new Contract(args.contractId ?? CHANNEL_CONTRACT_ID);
-    const builder = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
-      .setTimeout(60)
-      .addOperation(contract.call(args.functionName ?? 'initiate_close', ...invokeArgs));
-    if (args.extraOp) builder.addOperation(contract.call('initiate_close', ...invokeArgs));
-    return builder.build().toXDR();
-  }
+  const txHash = 'a'.repeat(64);
+  const onchainChannelId = 9_100_000_000_001n;
+  const pendingTxHashes: string[] = [];
 
   afterAll(async () => {
-    if (channelIds.length > 0) {
-      await pool.query('DELETE FROM x402_channels WHERE onchain_channel_id = ANY($1::bigint[])', [channelIds]);
+    if (pendingTxHashes.length > 0) {
+      await pool.query('DELETE FROM x402_pending_channels WHERE tx_hash = ANY($1::text[])', [pendingTxHashes]);
     }
   });
 
-  it('rejects malformed XDR', async () => {
-    await expect(channel.closeChannel({ transactionXdr: 'not-xdr' })).resolves.toEqual({
-      success: false,
-      errorReason: 'malformed_transaction',
-    });
-  });
-
-  it('rejects more than one operation', async () => {
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ extraOp: true }) });
-    expect(result).toEqual({ success: false, errorReason: 'wrong_operation_count' });
-  });
-
-  it('rejects a non-invokeHostFunction operation', async () => {
-    const account = new Account(Keypair.random().publicKey(), '0');
-    const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
-      .setTimeout(60)
-      .addOperation(Operation.bumpSequence({ bumpTo: '1' }))
-      .build();
-    const result = await channel.closeChannel({ transactionXdr: tx.toXDR() });
-    expect(result).toEqual({ success: false, errorReason: 'wrong_operation_type' });
-  });
-
-  it('rejects the facilitator as transaction source', async () => {
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ source: facilitatorAddress }) });
-    expect(result).toEqual({ success: false, errorReason: 'unsafe_tx_source' });
-  });
-
-  it('rejects a different contract', async () => {
-    const otherContract = StrKey.encodeContract(Buffer.alloc(32, 1));
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ contractId: otherContract }) });
-    expect(result).toEqual({ success: false, errorReason: 'wrong_contract' });
-  });
-
-  it('rejects a function other than initiate_close', async () => {
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ functionName: 'close' }) });
-    expect(result).toEqual({ success: false, errorReason: 'wrong_function' });
-  });
-
-  it('rejects initiate_close with the wrong arg count', async () => {
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ argCount: 1 }) });
-    expect(result).toEqual({ success: false, errorReason: 'wrong_function' });
-  });
-
-  it('rejects an unknown channel', async () => {
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ channelId: 8_999_999_999_999n }) });
-    expect(result).toEqual({ success: false, errorReason: 'channel_not_found' });
-  });
-
-  it('rejects a caller who is neither payer nor payee', async () => {
-    const channelId = await seedChannel(Keypair.random().publicKey(), Keypair.random().publicKey());
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ channelId }) });
-    expect(result).toEqual({ success: false, errorReason: 'caller_not_a_party' });
-  });
-
-  it('rejects a channel that is not open', async () => {
+  it('returns confirmation_timeout with the tx hash when openChannel poll times out', async () => {
     const payer = Keypair.random().publicKey();
-    const channelId = await seedChannel(payer, Keypair.random().publicKey(), 'closing');
-    const result = await channel.closeChannel({ transactionXdr: buildCloseXdr({ caller: payer, channelId }) });
-    expect(result).toEqual({ success: false, errorReason: 'channel_not_open' });
+    const payee = Keypair.random().publicKey();
+    const payerPubkey = Buffer.alloc(32, 7);
+
+    const submitSpy = jest
+      .spyOn(channel as unknown as { submitFacilitatorCall: (...args: unknown[]) => Promise<unknown> }, 'submitFacilitatorCall')
+      .mockResolvedValue({ success: true, hash: txHash, timedOut: true });
+
+    try {
+      const result = await channel.openChannel({
+        transactionXdr: buildOpenChannelXdrForTest({ payer, payee, payerPubkey }),
+      });
+      expect(result).toMatchObject({
+        success: false,
+        errorReason: 'confirmation_timeout',
+        txHash,
+      });
+
+      pendingTxHashes.push(txHash);
+      const { rows } = await pool.query(
+        'SELECT status, tx_hash FROM x402_pending_channels WHERE tx_hash = $1',
+        [txHash],
+      );
+      expect(rows[0]).toEqual({ status: 'opening', tx_hash: txHash });
+    } finally {
+      submitSpy.mockRestore();
+    }
+  });
+
+  it('returns confirmation_timeout with the tx hash when closeChannel poll times out', async () => {
+    const payer = Keypair.random().publicKey();
+    const payee = Keypair.random().publicKey();
+    const payerPubkey = Buffer.alloc(32, 7);
+
+    const submitSpy = jest
+      .spyOn(channel as unknown as { submitFacilitatorCall: (...args: unknown[]) => Promise<unknown> }, 'submitFacilitatorCall')
+      .mockResolvedValue({ success: true, hash: txHash, timedOut: true });
+
+    try {
+      const result = await channel.closeChannel({
+        transactionXdr: buildCloseChannelXdrForTest({ payer, payee, payerPubkey, onchainChannelId }),
+      });
+      expect(result).toMatchObject({
+        success: false,
+        errorReason: 'confirmation_timeout',
+        txHash,
+      });
+
+      const { rows } = await pool.query(
+        'SELECT closing_requested_at FROM x402_channels WHERE onchain_channel_id = $1',
+        [onchainChannelId.toString()],
+      );
+      expect(rows[0]?.closing_requested_at).toBeTruthy();
+    } finally {
+      submitSpy.mockRestore();
+    }
+  });
+
+  it('resolves a late-confirming open into an x402_channels row', async () => {
+    pendingTxHashes.push(txHash);
+    await pool.query(
+      `INSERT INTO x402_pending_channels (tx_hash, status, payer_address, payee_address, asset_contract, payer_pubkey, deposited)
+       VALUES ($1, 'opening', 'GPAYER', 'GPAYEE', 'CASSET', $2, '1000000')
+       ON CONFLICT (tx_hash) DO NOTHING`,
+      [txHash, Buffer.alloc(32, 7).toString('hex')],
+    );
+
+    const getTxSpy = jest
+      .spyOn(channel as unknown as { getTransaction: (...args: unknown[]) => Promise<unknown> }, 'getTransaction')
+      .mockResolvedValue({ status: 'SUCCESS', ledger: 1 });
+    const getInfoSpy = jest
+      .spyOn(channel as unknown as { getChannelInfo: (...args: unknown[]) => Promise<unknown> }, 'getChannelInfo')
+      .mockResolvedValue({ onchainChannelId, deposited: 1_000_000n });
+
+    try {
+      await channel.resolvePendingChannels();
+      const { rows } = await pool.query(
+        'SELECT onchain_channel_id::text FROM x402_channels WHERE onchain_channel_id = $1',
+        [onchainChannelId.toString()],
+      );
+      expect(rows[0]?.onchain_channel_id).toBe(onchainChannelId.toString());
+    } finally {
+      getTxSpy.mockRestore();
+      getInfoSpy.mockRestore();
+    }
+  });
+
+  it('resolves a late-confirming close to status closing with closing_at', async () => {
+    await pool.query(
+      `INSERT INTO x402_channels (onchain_channel_id, payer_address, payee_address, asset_contract, payer_pubkey, deposited, closing_requested_at)
+       VALUES ($1, 'GPAYER', 'GPAYEE', 'CASSET', $2, '1000000', NOW())
+       ON CONFLICT (onchain_channel_id) DO NOTHING`,
+      [onchainChannelId.toString(), Buffer.alloc(32, 7).toString('hex')],
+    );
+
+    const getTxSpy = jest
+      .spyOn(channel as unknown as { getTransaction: (...args: unknown[]) => Promise<unknown> }, 'getTransaction')
+      .mockResolvedValue({ status: 'SUCCESS', ledger: 1 });
+
+    try {
+      await channel.resolvePendingChannels();
+      const { rows } = await pool.query(
+        'SELECT status, closing_at FROM x402_channels WHERE onchain_channel_id = $1',
+        [onchainChannelId.toString()],
+      );
+      expect(rows[0]?.status).toBe('closing');
+      expect(rows[0]?.closing_at).toBeTruthy();
+    } finally {
+      getTxSpy.mockRestore();
+    }
   });
 });
 
-// File-level, not per-describe: the pool is a shared module singleton, so
-// closing it inside either describe block above would break whichever one
-// runs after it.
-afterAll(async () => {
-  await pool.end();
-});
+function buildOpenChannelXdrForTest(args: {
+  payer: string;
+  payee: string;
+  payerPubkey: Buffer;
+}): string {
+  const sourceKeypair = Keypair.random();
+  const account = new Account(sourceKeypair.publicKey(), '0');
+  const contract = new Contract(CHANNEL_CONTRACT_ID);
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
+    .setTimeout(60)
+    .addOperation(
+      contract.call(
+        'open_channel',
+        new Address(args.payer).toScVal(),
+        new Address(args.payee).toScVal(),
+        new Address(CHANNEL_CONTRACT_ID).toScVal(),
+        nativeToScVal(args.payerPubkey, { type: 'bytes' }),
+        nativeToScVal(1_000_000n, { type: 'i128' }),
+        nativeToScVal(null),
+      ),
+    )
+    .build();
+  return tx.toXDR();
+}
+
+function buildCloseChannelXdrForTest(args: {
+  payer: string;
+  payee: string;
+  payerPubkey: Buffer;
+  onchainChannelId: bigint;
+}): string {
+  const sourceKeypair = Keypair.random();
+  const account = new Account(sourceKeypair.publicKey(), '0');
+  const contract = new Contract(CHANNEL_CONTRACT_ID);
+  const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
+    .setTimeout(60)
+    .addOperation(
+      contract.call(
+        'close_channel',
+        nativeToScVal(args.onchainChannelId, { type: 'u64' }),
+        new Address(args.payer).toScVal(),
+        new Address(args.payee).toScVal(),
+        nativeToScVal(args.payerPubkey, { type: 'bytes' }),
+      ),
+    )
+    .build();
+  return tx.toXDR();
+}

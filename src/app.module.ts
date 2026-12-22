@@ -3,10 +3,12 @@ import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ScheduleModule } from '@nestjs/schedule';
 import { ReconcilerWatchdogService } from './observability/reconciler-watchdog.service';
 import { ComplianceCanaryService } from './observability/compliance-canary.service';
+import { PoolShutdownService } from './db/pool-shutdown.service';
 import { FeesModule } from './fees/fees.module';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { LoggerModule } from 'nestjs-pino';
 import { AllExceptionsFilter } from './observability/all-exceptions.filter';
+import { serializeReq } from './observability/pino-serializers';
 import { AuthModule } from './auth/auth.module';
 import { LinksModule } from './links/links.module';
 import { SessionsModule } from './sessions/sessions.module';
@@ -37,8 +39,16 @@ const isProd = process.env.NODE_ENV === 'production';
         // straight into the log stream — fixing observability by creating
         // a credential leak would be a net loss, not a fix.
         redact: {
-          paths: ['req.headers.cookie', 'req.headers.authorization', 'res.headers["set-cookie"]'],
+          paths: [
+            'req.headers.cookie',
+            'req.headers.authorization',
+            'req.headers["x-anchor-token"]',
+            'res.headers["set-cookie"]',
+          ],
           censor: '[redacted]',
+        },
+        serializers: {
+          req: serializeReq,
         },
         // The activity/checkout/cash-out pages poll these every 2-3s while
         // open — logging every poll at request/response granularity would
@@ -82,6 +92,7 @@ const isProd = process.env.NODE_ENV === 'production';
   providers: [
     ReconcilerWatchdogService,
     ComplianceCanaryService,
+    PoolShutdownService,
     { provide: APP_GUARD, useClass: ThrottlerGuard },
     { provide: APP_FILTER, useClass: AllExceptionsFilter },
   ],

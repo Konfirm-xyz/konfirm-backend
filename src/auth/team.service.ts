@@ -13,6 +13,7 @@ import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import { pool } from '../db/pool';
 import { resolveSessionSecret } from '../common/secrets';
+import { buildAppUrl } from '../common/app-url';
 import { MAILER, Mailer } from '../mail/mailer';
 import { normalizeEmail, MerchantClaims } from './auth.service';
 import { LoginAttempts } from '../common/login-attempts';
@@ -80,6 +81,10 @@ export class TeamService {
       throw new ConflictException('this email is already a team member');
     }
 
+    // Resolve the app URL before touching the invite table so a misconfigured
+    // production deploy fails the request instead of inserting a dead invite.
+    const appUrl = buildAppUrl();
+
     // Invalidate any pending invite for this (merchant, email) so the
     // recipient only has one live link at a time.
     await pool.query(
@@ -95,7 +100,6 @@ export class TeamService {
       [merchantId, email, role, sha256(rawToken), invitedByMemberId, INVITE_TTL_HOURS],
     );
 
-    const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
     const { rows: merchantNameRows } = await pool.query('SELECT name FROM merchants WHERE id = $1', [merchantId]);
     const merchantName = merchantNameRows[0]?.name ?? 'your team';
 
@@ -127,7 +131,7 @@ export class TeamService {
   ): Promise<{ token: string; member: Omit<MerchantClaims, 'sv'> }> {
     const { rows } = await pool.query(
       `UPDATE member_invites SET accepted_at = NOW()
-       WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE token_hash = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        RETURNING id, merchant_id, email, role, invited_by`,
       [sha256(rawToken)],
     );
@@ -204,10 +208,150 @@ export class TeamService {
     if (!ok) {
       this.memberLoginAttempts.recordFailure(account);
       throw invalid();
+/* … truncated 72 chars — edit only what you need near the top … */
+    // If the same email is a member of multiple merchants, we use the first
+    // match — in practice this is extremely uncommon, and the accept-invite
+    // flow uses team-specific tokens, not email-only logins, for that case.
+    const row = rows[0];
+    const ok = await bcrypt.compare(password, row.password_hash);
+    if (!ok) throw invalid();
+
+    if (row.merchant_status === 'suspended') {
+      throw new ForbiddenException('this account has been suspended — contact support');
+    }
+
+    const claims: MerchantClaims = {
+      id: row.merchant_id,
+      email: row.email,
+      name: row.name,
+      stellar_base_address: row.stellar_base_address,
+      member_id: row.id,
+      role: row.role,
+    };
+    const token = this.issueToken(claims, row.session_version);
+    const { sv: _sv, ...member } = { ...claims, sv: row.session_version };
+    return { token, member };
+  }
+
+  // List all members for a merchant (owner + staff).
+  async listMembers(merchantId: string) {
+    const { rows } = await pool.query(
+      `SELECT id, email, name, role, created_at
+       FROM merchant_members
+       WHERE merchant_id = $1
+       ORDER BY created_at ASC`,
+      [merchantId],
+    );
+    return rows;
+  }
+
+  // Remove a member. Owners can remove any member; staff cannot remove anyone.
+  // The owner cannot remove themselves if they are the only owner.
+  async removeMember(
+    actingMemberId: string,
+    merchantId: string,
+    targetMemberId: string,
+  ): Promise<void> {
+    // Verify the acting party is an owner.
+    const { rows: actorRows } = await pool.query(
+      `SELECT role FROM merchant_members WHERE id = $1 AND merchant_id = $2`,
+      [actingMemberId, merchantId],
+    );
+    if (!actorRows[0]) throw new ForbiddenException('member not found');
+    if (actorRows[0].role !== 'owner') {
+      throw new ForbiddenException('only owners can remove team members');
     }
 
     this.memberLoginAttempts.recordSuccess(account);
 
+    // Prevent removing the last owner — someone must be able to manage the account.
+    if (targetRows[0].role === 'owner') {
+      const { rows: ownerCount } = await pool.query(
+        `SELECT COUNT(*) AS cnt FROM merchant_members WHERE merchant_id = $1 AND role = 'owner'`,
+        [merchantId],
+      );
+      if (Number(ownerCount[0].cnt) <= 1) {
+        throw new BadRequestException('cannot remove the last owner — promote another member to owner first');
+      }
+    }
+
+    await pool.query('DELETE FROM merchant_members WHERE id = $1', [targetMemberId]);
+  }
+
+  // List pending (not yet accepted, not yet expired) invites for a merchant.
+  async listPendingInvites(merchantId: string) {
+    const { rows } = await pool.query(
+      `SELECT id, email, role, expires_at, created_at
+       FROM member_invites
+       WHERE merchant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+       ORDER BY created_at DESC`,
+      [merchantId],
+    );
+    return rows;
+  }
+
+  // Revoke an open invite so its link can no longer be accepted. Owner-only,
+  // like invite/removeMember. Only unaccepted, unexpired, not-yet-revoked
+  // invites for this merchant match; anything else is a 404.
+  async revokeInvite(actingMemberId: string, merchantId: string, inviteId: string): Promise<void> {
+    const { rows: actorRows } = await pool.query(
+      `SELECT role FROM merchant_members WHERE id = $1 AND merchant_id = $2`,
+      [actingMemberId, merchantId],
+    );
+    if (!actorRows[0]) throw new ForbiddenException('member not found');
+    if (actorRows[0].role !== 'owner') {
+      throw new ForbiddenException('only owners can revoke team invites');
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE member_invites SET revoked_at = NOW()
+       WHERE id = $1 AND merchant_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+       RETURNING id`,
+      [inviteId, merchantId],
+    );
+    if (rows.length === 0) throw new NotFoundException('invite not found');
+  }
+
+  // One-time bootstrap for merchants who signed up via the standard signup
+  // flow and don't yet have a merchant_members row. Creates an owner row so
+  // they can use the invite endpoints. Idempotent — returns the existing row
+  // if one already exists (matched by merchant_id + email). The password is
+  // set separately because the direct-merchant session doesn't carry it.
+  async bootstrapOwner(
+    merchantId: string,
+    email: string,
+    name: string,
+    password: string,
+  ): Promise<{ token: string; memberId: string }> {
+    email = normalizeEmail(email);
+
+    // Idempotency: if the owner row already exists, just return a new token.
+    const { rows: existing } = await pool.query(
+      `SELECT id, session_version FROM merchant_members
+       WHERE merchant_id = $1 AND email = $2`,
+      [merchantId, email],
+    );
+
+    let memberId: string;
+    let sessionVersion: number;
+
+    if (existing.length > 0) {
+      memberId = existing[0].id;
+      sessionVersion = existing[0].session_version;
+    } else {
+      const passwordHash = await bcrypt.hash(password, 10);
+      const { rows } = await pool.query(
+        `INSERT INTO merchant_members (merchant_id, email, password_hash, name, role)
+         VALUES ($1, $2, $3, $4, 'owner')
+         RETURNING id, session_version`,
+        [merchantId, email, passwordHash, name],
+      );
+      memberId = rows[0].id;
+      sessionVersion = rows[0].session_version;
+    }
+
+    // Fetch stellar_base_address from the parent merchant for the JWT.
+    const { rows: mRows } = await pool.query('SELECT stellar_base_address FROM merchants WHERE id = $1', [merchantId]);
     const claims: MerchantClaims = {
       id: member.merchant_id,
       email: member.email,
