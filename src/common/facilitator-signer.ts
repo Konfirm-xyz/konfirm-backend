@@ -168,42 +168,55 @@ export function getFacilitatorSigner(): Promise<Ed25519Signer> {
 // shot settlement, channel open/close, and the keeper's checkpoint/
 // finalize_close — signs with this same signer/account, so two of them
 // racing (e.g. two concurrent /x402/settle calls, or a settle landing
-// mid-sweep) independently fetch the same "current" sequence number and
-// only one submission survives; the other fails with a bad-sequence
-// error. A simple promise-chained queue serializes just the
-// fetch-sequence-through-submit critical section across every call site
-// sharing this signer, without needing a distributed lock — there is only
-// ever one process holding this signer's key. Chained with `.then(fn, fn)`
-// rather than `.finally()` so the queue always advances to the next
-// waiter regardless of whether the previous submission succeeded or
-// threw — a `.finally()` here would still surface the rejection.
+// while the keeper is checkpointing) would collide on the sequence number
+// and one would fail. Serialize them through a single promise chain.
 let submissionQueue: Promise<unknown> = Promise.resolve();
 
-export function withFacilitatorSubmissionLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = submissionQueue.then(fn, fn);
-  submissionQueue = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+// Default deadline for a single critical section. Covers the 15 s poll
+// window plus RPC/KMS round trips; if a call inside the lock never settles
+// (stalled TCP connection to RPC or KMS), the queue must still move on
+// instead of wedging every later facilitator submission until restart.
+export const FACILITATOR_LOCK_TIMEOUT_MS = 90_000;
+
+export class FacilitatorLockTimeoutError extends Error {
+  readonly code = 'facilitator_lock_timeout';
+  constructor(timeoutMs: number) {
+    super(`facilitator submission lock timed out after ${timeoutMs}ms`);
+    this.name = 'FacilitatorLockTimeoutError';
+  }
 }
 
-// Same one-in-flight-per-source-account reasoning as above, but keyed by
-// the treasury signer's own address: each treasury signer is a distinct
-// account with its own sequence number, so two settlements signed by the
-// same signer must not race, while signer2 and signer3 can proceed in
-// parallel.
-const treasurySubmissionQueues = new Map<string, Promise<unknown>>();
-
-export function withTreasurySignerSubmissionLock<T>(address: string, fn: () => Promise<T>): Promise<T> {
-  const previous = treasurySubmissionQueues.get(address) ?? Promise.resolve();
-  const run = previous.then(fn, fn);
-  treasurySubmissionQueues.set(
-    address,
+export function withFacilitatorSubmissionLock<T>(
+  fn: () => Promise<T>,
+  timeoutMs: number = FACILITATOR_LOCK_TIMEOUT_MS,
+): Promise<T> {
+  const run = submissionQueue.then(fn, fn);
+  // The queue advances on the raced promise, so a hung fn cannot block
+  // later submissions. The abandoned fn may still settle later; swallow
+  // its rejection so it doesn't surface as an unhandled rejection.
+  const raced = new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new FacilitatorLockTimeoutError(timeoutMs);
+      // eslint-disable-next-line no-console
+      console.error(`[facilitator] ${err.message}`);
+      void import('@sentry/node')
+        .then((Sentry) => Sentry.captureException(err))
+        .catch(() => undefined);
+      reject(err);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
     run.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
-  return run;
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+  submissionQueue = raced.catch(() => undefined);
+  run.catch(() => undefined);
+  return raced;
 }

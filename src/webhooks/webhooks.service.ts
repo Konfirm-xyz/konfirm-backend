@@ -1,5 +1,6 @@
 import { Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { PoolClient } from 'pg';
 import { pool } from '../db/pool';
 
 // Merchant-configurable webhooks (issue #248).
@@ -66,31 +67,110 @@ export class WebhooksService {
   }
 
   // Upsert: a merchant has exactly one endpoint, so "configure" is idempotent
-  // rather than a create-then-conflict dance. The secret is only ever
-  // returned here, at write time, so the merchant can copy it into their own
-  // verifier; reads never echo it back.
+  // rather than a create-then-conflict dance. A secret is generated only on
+  // first configure (insert) or when explicitly rotated, and is returned only
+  // when created, explicitly provided, or rotated; reads and partial updates
+  // never echo or overwrite it.
   async upsert(
     merchantId: string,
     input: { url: string; secret?: string; enabled?: boolean },
   ): Promise<WebhookConfig & { secret: string }> {
     const secret = input.secret ?? randomBytes(32).toString('hex');
-    const { rows } = await pool.query<WebhookConfig & { secret: string }>(
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const existingRes = await client.query<{ url: string; enabled: boolean }>(
+        'SELECT url, enabled FROM merchant_webhooks WHERE merchant_id = $1 FOR UPDATE',
+        [merchantId],
+      );
+      const existing = existingRes.rows[0];
+
+      const { rows } = await client.query<WebhookConfig & { secret: string }>(
+        `INSERT INTO merchant_webhooks (merchant_id, url, secret, enabled)
+         VALUES ($1, $2, $3, COALESCE($4, TRUE))
+         ON CONFLICT (merchant_id) DO UPDATE
+           SET url = EXCLUDED.url,
+               secret = EXCLUDED.secret,
+               enabled = EXCLUDED.enabled,
+               updated_at = NOW()
+         RETURNING id, merchant_id, url, secret, enabled, created_at, updated_at`,
+        [merchantId, input.url, secret, input.enabled ?? null],
+      );
+      const row = rows[0];
+
+      if (!row.enabled || (existing && existing.url !== row.url)) {
+        await this.failPendingDeliveries(client, merchantId);
+      }
+
+      await client.query('COMMIT');
+      return row;
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+    input: { url: string; secret?: string; enabled?: boolean; rotate_secret?: boolean },
+  ): Promise<WebhookConfig & { secret?: string }> {
+    const explicitOrRotatedSecret =
+      input.secret ?? (input.rotate_secret ? randomBytes(32).toString('hex') : null);
+    const insertSecret = explicitOrRotatedSecret ?? randomBytes(32).toString('hex');
+    const { rows } = await pool.query<WebhookConfig & { secret: string; inserted: boolean }>(
       `INSERT INTO merchant_webhooks (merchant_id, url, secret, enabled)
-       VALUES ($1, $2, $3, COALESCE($4, TRUE))
+       VALUES ($1, $2, $4, COALESCE($5, TRUE))
        ON CONFLICT (merchant_id) DO UPDATE
          SET url = EXCLUDED.url,
-             secret = EXCLUDED.secret,
-             enabled = EXCLUDED.enabled,
+             secret = COALESCE($3, merchant_webhooks.secret),
+             enabled = COALESCE($5, merchant_webhooks.enabled),
              updated_at = NOW()
-       RETURNING id, merchant_id, url, secret, enabled, created_at, updated_at`,
-      [merchantId, input.url, secret, input.enabled ?? null],
+       RETURNING id, merchant_id, url, secret, enabled, created_at, updated_at, (xmax = 0) AS inserted`,
+      [merchantId, input.url, explicitOrRotatedSecret, insertSecret, input.enabled ?? null],
     );
+    const { inserted, secret, ...config } = rows[0];
+    if (inserted || explicitOrRotatedSecret !== null) {
+      return { ...config, secret };
+    }
+    return config;
+  }
+
+  async rotateSecret(merchantId: string): Promise<WebhookConfig & { secret: string }> {
+    const secret = randomBytes(32).toString('hex');
+    const { rows } = await pool.query<WebhookConfig & { secret: string }>(
+      `UPDATE merchant_webhooks
+       SET secret = $2, updated_at = NOW()
+       WHERE merchant_id = $1
+       RETURNING id, merchant_id, url, secret, enabled, created_at, updated_at`,
+      [merchantId, secret],
+    );
+    if (!rows[0]) throw new NotFoundException('no webhook configured');
     return rows[0];
   }
 
   async remove(merchantId: string): Promise<void> {
-    const { rowCount } = await pool.query('DELETE FROM merchant_webhooks WHERE merchant_id = $1', [merchantId]);
-    if (!rowCount) throw new NotFoundException('no webhook configured');
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rowCount } = await client.query('DELETE FROM merchant_webhooks WHERE merchant_id = $1', [merchantId]);
+      if (!rowCount) {
+        throw new NotFoundException('no webhook configured');
+      }
+      await this.failPendingDeliveries(client, merchantId);
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw err;
+    } finally {
+      client.release();
+    }
+  }
+
+  private async failPendingDeliveries(client: PoolClient, merchantId: string): Promise<void> {
+    await client.query(
+      `UPDATE webhook_deliveries
+       SET status = 'failed', last_error = 'endpoint disabled'
+       WHERE merchant_id = $1 AND status = 'pending'`,
+      [merchantId],
+    );
   }
 
   // --- Events ---
@@ -133,9 +213,34 @@ export class WebhooksService {
 
     await pool.query(
       `INSERT INTO webhook_deliveries (merchant_id, payment_id, event, payload)
-       VALUES ($1, $2, $3, $4)`,
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (payment_id, event) WHERE payment_id IS NOT NULL DO NOTHING`,
       [payment.merchant_id, paymentId, event, JSON.stringify(payload)],
     );
+  }
+
+  // Outbox producer for payments written or updated outside the API request
+  // path (e.g. by the Rust reconciler). Idempotent via both the
+  // webhook_enqueued_status watermark on payments and the unique index on
+  // webhook_deliveries(payment_id, event).
+  async enqueuePendingPaymentEvents(limit = 100): Promise<number> {
+    const { rows } = await pool.query<{ id: string; status: string }>(
+      `SELECT id, status
+       FROM payments
+       WHERE status IN ('paid', 'held', 'disputed')
+         AND webhook_enqueued_status IS DISTINCT FROM status
+       ORDER BY created_at ASC
+       LIMIT $1`,
+      [limit],
+    );
+    for (const row of rows) {
+      await this.enqueuePaymentEvent(row.id, row.status);
+      await pool.query(
+        `UPDATE payments SET webhook_enqueued_status = $2 WHERE id = $1 AND status = $2`,
+        [row.id, row.status],
+      );
+    }
+    return rows.length;
   }
 
   // --- Delivery ---

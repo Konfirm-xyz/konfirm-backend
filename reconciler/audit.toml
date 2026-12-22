@@ -1,0 +1,14 @@
+# cargo-audit configuration for the reconciler. CI runs `cargo audit --deny warnings`
+# in reconciler/ (see .github/workflows/ci.yml), so any advisory not listed here
+# fails the build. Every entry needs a reason. Remove an entry once the upstream
+# fix lands. Source of truth for accepted advisories: docs/RUNBOOK.md.
+[advisories]
+ignore = [
+    # rustls-pemfile 1.0.4 (unmaintained). Pulled in transitively by
+    # soroban-client 0.6.0 via its reqwest 0.11 stack. soroban-client 0.6.0 is
+    # the only published version, so there is no fix available from this repo.
+    "RUSTSEC-2025-0134",
+    # TODO: h2 0.3.27, also pulled in via soroban-client 0.6.0. Add the exact
+    # RUSTSEC ID reported by `cargo audit` here after confirming it locally.
+    # Do not add a guessed ID.
+]

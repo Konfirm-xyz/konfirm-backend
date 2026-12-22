@@ -273,4 +273,33 @@ describe('PaymentAttestationSweeperService (integration, real Postgres)', () => 
       lockClient.release();
     }
   });
+  it('void sweep rotates past the first batch so the newest of 21 attested payments is voided', async () => {
+    const attestation = app.get(PaymentAttestationService);
+    const ids: string[] = [];
+    for (let i = 0; i < 21; i++) {
+      const id = await seedPayment(`void-rotation-${stamp}-${i}`);
+      await pool.query(
+        `UPDATE payments SET onchain_payment_id = $2, attested_at = NOW(),
+                created_at = NOW() - ($3 || ' minutes')::interval
+         WHERE id = $1`,
+        [id, String(900000 + i), String(100 - i)],
+      );
+      ids.push(id);
+    }
+    const newestOnchainId = String(900000 + 20);
+    const spy = jest
+      .spyOn(attestation, 'isVoided')
+      .mockImplementation(async (onchainId: string) => onchainId === newestOnchainId);
+    try {
+      // BATCH_SIZE is 20, so the newest row is only reachable on a later sweep.
+      for (let i = 0; i < 3; i++) await sweeper.sweepVoids();
+      const { rows } = await pool.query<{ status: string }>(
+        'SELECT status FROM payments WHERE id = $1',
+        [ids[20]],
+      );
+      expect(rows[0].status).toBe('voided');
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

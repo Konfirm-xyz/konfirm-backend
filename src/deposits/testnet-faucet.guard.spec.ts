@@ -3,15 +3,20 @@ import { TestnetFaucetGuard } from './testnet-faucet.guard';
 
 describe('TestnetFaucetGuard', () => {
   const guard = new TestnetFaucetGuard();
-  const original = process.env.ENABLE_TESTNET_FAUCET;
+  const originalFlag = process.env.ENABLE_TESTNET_FAUCET;
+  const originalNetwork = process.env.STELLAR_NETWORK;
 
   afterEach(() => {
-    if (original === undefined) delete process.env.ENABLE_TESTNET_FAUCET;
-    else process.env.ENABLE_TESTNET_FAUCET = original;
+    if (originalFlag === undefined) delete process.env.ENABLE_TESTNET_FAUCET;
+    else process.env.ENABLE_TESTNET_FAUCET = originalFlag;
+
+    if (originalNetwork === undefined) delete process.env.STELLAR_NETWORK;
+    else process.env.STELLAR_NETWORK = originalNetwork;
   });
 
   it('is closed by default', () => {
     delete process.env.ENABLE_TESTNET_FAUCET;
+    delete process.env.STELLAR_NETWORK;
     expect(() => guard.canActivate({} as never)).toThrow(NotFoundException);
   });
 
@@ -20,8 +25,15 @@ describe('TestnetFaucetGuard', () => {
     expect(() => guard.canActivate({} as never)).toThrow(NotFoundException);
   });
 
-  it('opens only when explicitly enabled', () => {
+  it('opens on testnet when explicitly enabled', () => {
+    process.env.STELLAR_NETWORK = 'testnet';
     process.env.ENABLE_TESTNET_FAUCET = 'true';
     expect(guard.canActivate({} as never)).toBe(true);
+  });
+
+  it('returns 404 on mainnet even when ENABLE_TESTNET_FAUCET is true', () => {
+    process.env.STELLAR_NETWORK = 'mainnet';
+    process.env.ENABLE_TESTNET_FAUCET = 'true';
+    expect(() => guard.canActivate({} as never)).toThrow(NotFoundException);
   });
 });

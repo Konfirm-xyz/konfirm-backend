@@ -20,7 +20,15 @@ mkdir -p "$BACKUP_DIR"
 # --clean/--if-exists for a clean re-import — a plain SQL dump would work
 # too, but this is smaller and lets pg_restore do selective/parallel restores
 # if the database ever grows enough for that to matter.
-pg_dump -Fc "$DB_NAME" > "$OUT_FILE"
+# Write to a .partial file and only rename it to the final name once it has
+# been verified. A dump that fails midway (connection drop, disk full, version
+# mismatch) would otherwise leave a truncated *.dump that looks valid, gets
+# counted toward the retention below, and is accepted by restore.sh.
+# The trap removes the partial file on any exit, including failures above.
+trap 'rm -f "$OUT_FILE.partial"' EXIT
+pg_dump -Fc "$DB_NAME" > "$OUT_FILE.partial"
+pg_restore --list "$OUT_FILE.partial" > /dev/null
+mv "$OUT_FILE.partial" "$OUT_FILE"
 
 echo "Backed up '$DB_NAME' to $OUT_FILE ($(du -h "$OUT_FILE" | cut -f1))"
 

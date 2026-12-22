@@ -8,6 +8,8 @@ const RECONCILER_STALE_AFTER_MINUTES = 15;
 
 export interface AdminStats {
   merchants: { total: number; active: number; suspended: number; pending: number };
+  // Only status = 'paid' payments count as volume (same rule as AdminFeeRevenueService):
+  // held, disputed and voided payments are not realized.
   payments: { today_count: number; today_net_usdc: string; last_7d_net_usdc: string };
   // Newest-last, one entry per day, always 7 entries — zero-filled for days
   // with no payments so the chart never has to guess about a gap.
@@ -41,13 +43,13 @@ export class AdminStatsService {
       pool.query(`SELECT status, COUNT(*)::int AS count FROM merchants GROUP BY status`),
       pool.query(
         `SELECT COUNT(*)::int AS count, COALESCE(SUM(net_usdc), 0) AS net_usdc
-         FROM payments WHERE created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
+         FROM payments WHERE status = 'paid' AND created_at >= date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
       ),
       pool.query(
         `SELECT to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
                 COALESCE(SUM(net_usdc), 0)::text AS net_usdc
          FROM payments
-         WHERE created_at >= $1::timestamptz
+         WHERE status = 'paid' AND created_at >= $1::timestamptz
          GROUP BY 1
          ORDER BY 1`,
         [windowStart],

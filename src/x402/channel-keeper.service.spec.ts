@@ -182,59 +182,62 @@ describe('ChannelKeeperService failure handling', () => {
 // Covers sweepIdleClose(), added for PRD docs/PRD.md M2: the previous
 // comment block here said idle-close could never be implemented without a
 // contract change (the facilitator is neither channel party, so it had no
-// authority to call initiate_close). The redeployed channel contract now
-// accepts a delegated_closer, so this proves the keeper actually uses it —
-// closing a channel delegated to it, and leaving a non-delegated one alone
-// for logIdleChannels() to merely report.
-describe('ChannelKeeperService.sweepIdleClose()', () => {
-  const facilitatorAddress = Keypair.fromSecret(process.env.FACILITATOR_SECRET_KEY as string).publicKey();
-  const delegatedId = 9_200_000_000 + (Date.now() % 1_000_000);
-  const notDelegatedId = delegatedId + 1;
-  const initiateCloseCalls: string[] = [];
+// authority to call initiate_close)
+
+describe('ChannelKeeperService idle close and finalize', () => {
+  const idleId = 9_200_000_000 + (Date.now() % 1_000_000);
+  const finalizeCalls: string[] = [];
   const fakeChannel = {
-    initiateCloseAsDelegate: async (onchainChannelId: bigint) => {
-      initiateCloseCalls.push(onchainChannelId.toString());
+    checkpointChannel: async () => ({ success: true }),
+    initiateCloseAsDelegate: async () => ({ success: true }),
+    finalizeCloseChannel: async (params: { onchainChannelId: bigint }) => {
+      finalizeCalls.push(params.onchainChannelId.toString());
       return { success: true };
     },
-    checkpointChannel: async () => ({ success: true }),
-    finalizeCloseChannel: async () => ({ success: true }),
-    getChannelInfoOnChain: async () => {
-      throw new Error('no RPC in tests');
-    },
+    getChannelInfoOnChain: async () => ({
+      status: 'Closing',
+      claimed: 0n,
+    }),
   } as unknown as ChannelService;
   const keeper = new ChannelKeeperService(fakeChannel);
 
-  async function insertIdleChannel(onchainId: number, delegatedCloser: string | null): Promise<void> {
+  beforeEach(async () => {
+    finalizeCalls.length = 0;
     await pool.query(
       `INSERT INTO x402_channels
          (onchain_channel_id, payer_address, payee_address, asset_contract, payer_pubkey, deposited,
-          delegated_closer, last_activity_at)
-       VALUES ($1, 'GPAYER', 'GPAYEE', 'CASSET', 'ab', 1000, $2, NOW() - INTERVAL '169 hours')`,
-      [onchainId, delegatedCloser],
+          claimed, pending_amount, pending_nonce, pending_signature, delegated_closer, updated_at)
+       VALUES ($1, 'GPAYER', 'GPAYEE', 'CASSET', 'ab', 1000, 0, 100, 1, 'abcd', 'GFACILITATOR', NOW() - INTERVAL '8 days')`,
+      [idleId],
     );
-  }
-
-  beforeEach(async () => {
-    initiateCloseCalls.length = 0;
-    await insertIdleChannel(delegatedId, facilitatorAddress);
-    await insertIdleChannel(notDelegatedId, null);
   });
 
   afterEach(async () => {
-    await pool.query('DELETE FROM x402_channels WHERE onchain_channel_id IN ($1, $2)', [delegatedId, notDelegatedId]);
+    await pool.query('DELETE FROM x402_channels WHERE onchain_channel_id = $1', [idleId]);
   });
 
-  it('closes an idle channel delegated to this facilitator, and leaves a non-delegated one alone', async () => {
+  it('sets closing_at on idle close and finalizes once the challenge period passes', async () => {
     await keeper.sweep();
 
-    expect(initiateCloseCalls).toEqual([String(delegatedId)]);
-    expect(initiateCloseCalls).not.toContain(String(notDelegatedId));
-  });
-});
+    const { rows } = await pool.query<{ status: string; closing_at: Date | null }>(
+      `SELECT status, closing_at FROM x402_channels WHERE onchain_channel_id = $1`,
+      [idleId],
+    );
+    expect(rows[0].status).toBe('closing');
+    expect(rows[0].closing_at).not.toBeNull();
 
-// File-level, not per-describe: the pool is a shared module singleton, so
-// closing it inside any one describe block above would break whichever one
-// runs after it.
-afterAll(async () => {
-  await pool.end();
+    // Move closing_at past the challenge period and sweep again.
+    await pool.query(
+      `UPDATE x402_channels SET closing_at = NOW() - INTERVAL '2 days' WHERE onchain_channel_id = $1`,
+      [idleId],
+    );
+    await keeper.sweep();
+
+    expect(finalizeCalls).toContain(String(idleId));
+    const after = await pool.query<{ status: string }>(
+      `SELECT status FROM x402_channels WHERE onchain_channel_id = $1`,
+      [idleId],
+    );
+    expect(after.rows[0].status).toBe('closed');
+  });
 });

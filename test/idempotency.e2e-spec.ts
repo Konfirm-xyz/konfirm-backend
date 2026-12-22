@@ -40,4 +40,18 @@ describe('duplicate-request protection (e2e)', () => {
     expect(b.id).toBe(a.id);
     expect(c.id).toBe(a.id);
   });
+
+  it('a failed anchor start releases its claim so a retry can start', async () => {
+    const token = `token-fail-${Date.now()}`;
+    const failing = jest.fn(async () => {
+      throw new Error('anchor down');
+    });
+    await expect(startInteractiveOnce('withdraw', 'GACCOUNT', 'USDC', token, failing)).rejects.toThrow('anchor down');
+
+    const succeeding = jest.fn(async () => ({ id: `race-retry-${Date.now()}`, url: 'https://anchor.example/hosted' }));
+    const session = await startInteractiveOnce('withdraw', 'GACCOUNT', 'USDC', token, succeeding);
+
+    expect(succeeding).toHaveBeenCalledTimes(1);
+    expect(session.id).toMatch(/^race-retry-/);
+  });
 });

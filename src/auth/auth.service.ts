@@ -1,4 +1,5 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
+import { maskEmail } from '../common/mask-email';
 import { createHash, randomBytes } from 'node:crypto';
 import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
@@ -148,7 +149,11 @@ export class AuthService {
        VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)
        RETURNING id, email, name, stellar_base_address, status`,
       [email, passwordHash, name, stellarBaseAddress, ownCode, promoFeeBps, promoExpiresAt, promoVolumeCap],
-    );
+    ).catch((err: { code?: string }) => {
+      // A concurrent signup passed the pre-check above; map the unique violation to 409 (#439).
+      if (err?.code === '23505') throw new ConflictException('an account with this email already exists');
+      throw err;
+    });
     const merchant = rows[0] as MerchantClaims;
 
     if (referrerId) {
@@ -344,7 +349,9 @@ export class AuthService {
 
   // Bumps session_version the same way a password reset does, so the token
   // being logged out (and any copy of it) stops passing AuthGuard. A missing
-  // or already-invalid token has nothing to revoke, so it's a no-op.
+  // or already-invalid token has nothing to revoke, so it's a no-op. So is a
+  // token that's already been superseded (its sv no longer matches the row):
+  // a replayed stale token must not be able to sign out the current sessions.
   // Member sessions (member_id present) bump merchant_members.session_version;
   // owner sessions bump merchants.session_version.
   async logout(token: string | undefined): Promise<void> {
@@ -357,11 +364,14 @@ export class AuthService {
     }
     if (claims.member_id) {
       await pool.query(
-        'UPDATE merchant_members SET session_version = session_version + 1 WHERE id = $1',
-        [claims.member_id],
+        'UPDATE merchant_members SET session_version = session_version + 1 WHERE id = $1 AND session_version = $2',
+        [claims.member_id, claims.sv ?? 0],
       );
     } else {
-      await pool.query('UPDATE merchants SET session_version = session_version + 1 WHERE id = $1', [claims.id]);
+      await pool.query(
+        'UPDATE merchants SET session_version = session_version + 1 WHERE id = $1 AND session_version = $2',
+        [claims.id, claims.sv ?? 0],
+      );
     }
   }
 
@@ -415,7 +425,9 @@ export class AuthService {
             volumeCapUsdc: row.promo_volume_cap_usdc,
             volumeSoFarUsdc: row.volume_so_far_usdc,
           },
-      referrals,
+      // Referral codes are shared publicly, so never hand a referrer the
+      // referred merchant's login email; return a masked form (#440).
+      referrals: referrals.map((r) => ({ ...r, email: maskEmail(r.email) })),
     };
   }
 
@@ -555,7 +567,13 @@ export class AuthService {
        WHERE id = $1
        RETURNING id, email, name, stellar_base_address, session_version`,
       [merchantId, newEmail],
-    );
+    ).catch((err: { code?: string }) => {
+      // Concurrent signup/change took the address after the pre-check (#439).
+      if (err?.code === '23505') {
+        throw new ConflictException('this email address is now taken — please start the change process again');
+      }
+      throw err;
+    });
     if (rows.length === 0) throw new NotFoundException('merchant not found');
     const row = rows[0];
     const merchant: MerchantClaims = {
