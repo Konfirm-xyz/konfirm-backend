@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
 import { parsePaginationInt } from '../common/numeric-validation';
 import { AdminGuard, AdminRoles, AuthedAdminRequest } from '../admin-auth/admin-auth.guard';
+import { passwordSchema } from '../admin-auth/admin-auth.controller';
 import { AdminMerchantsService } from './admin-merchants.service';
 import { AdminActionsService } from './admin-actions.service';
 import { AdminStatsService } from './admin-stats.service';
@@ -24,6 +25,7 @@ import { AdminExchangeRateService } from './admin-exchange-rate.service';
 import { AdminReferralsService } from './admin-referrals.service';
 import { AdminBazaarService } from './admin-bazaar.service';
 import { AdminTeamService } from './admin-team.service';
+import { AdminAdminsService } from './admin-admins.service';
 import { daysQuerySchema, DaysQuery } from './admin.schemas';
 import { FacilitatorSpendGuardService } from '../facilitator/facilitator-spend-guard.service';
 import { AuthService } from '../auth/auth.service';
@@ -102,6 +104,15 @@ const setFacilitatorCapSchema = z.object({
   capUsdc: z.number().finite().nonnegative('capUsdc must be non-negative'),
 });
 
+const createAdminSchema = z.object({
+  email: z.string().trim().toLowerCase().email(),
+  password: passwordSchema,
+  name: z.string().trim().min(1).max(200),
+  role: z.enum(['superadmin', 'support']),
+});
+
+const adminIdSchema = z.string().uuid('must be a valid UUID');
+
 // One controller for the whole admin resource surface rather than one per
 // domain. This has grown past the "5 resources" this comment used to say —
 // it's 18 services and ~30 routes now — but the reason still holds: every
@@ -137,6 +148,7 @@ export class AdminController {
     private readonly facilitatorSpendGuard: FacilitatorSpendGuardService,
     private readonly auth: AuthService,
     private readonly adminTeam: AdminTeamService,
+    private readonly adminAdmins: AdminAdminsService,
   ) {}
 
   @Get('stats')
@@ -378,6 +390,70 @@ export class AdminController {
     await this.adminTeam.revokeInvite(merchantId, inviteId);
     await this.actions.log(req.admin.id, 'merchant.team.revoke-invite', 'merchant', merchantId, { inviteId });
     return { ok: true };
+  }
+
+  // --- Admin accounts (#249/#32) ---
+  // Superadmin-only: an admin who can mint or deactivate admins can effectively
+  // grant themselves everything else.
+
+  @Get('admins')
+  @AdminRoles('superadmin')
+  @ApiOperation({
+    summary: 'List admin accounts',
+    description: 'Admin accounts, newest first. Password hashes are never returned. Paginate with limit/offset.',
+  })
+  @ApiQuery({ name: 'limit', required: false, type: 'number', description: 'Max results' })
+  @ApiQuery({ name: 'offset', required: false, type: 'number', description: 'Pagination offset' })
+  @ApiResponse({ status: 200, description: 'Array of admin account records.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin, or not a superadmin.' })
+  listAdmins(@Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery = { limit: undefined, offset: undefined }) {
+    return this.adminAdmins.list(query.limit, query.offset);
+  }
+
+  @Post('admins')
+  @AdminRoles('superadmin')
+  @ApiOperation({
+    summary: 'Create an admin account',
+    description: 'Creates an active admin with the given role. Logged to admin_actions as admin.create.',
+  })
+  @ApiBody(zodBody(createAdminSchema, 'Create admin account'))
+  @ApiResponse({ status: 201, description: 'Created admin record (no password hash).' })
+  @ApiResponse({ status: 400, description: 'Invalid email, password, name or role.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin, or not a superadmin.' })
+  @ApiResponse({ status: 409, description: 'An admin with that email already exists.' })
+  async createAdmin(
+    @Body(new ZodValidationPipe(createAdminSchema)) body: z.infer<typeof createAdminSchema>,
+    @Req() req: AuthedAdminRequest,
+  ) {
+    const admin = await this.adminAdmins.create(body.email, body.password, body.name, body.role);
+    await this.actions.log(req.admin.id, 'admin.create', 'admin', admin.id, {
+      email: admin.email,
+      role: admin.role,
+    });
+    return admin;
+  }
+
+  // Soft delete with immediate revocation: deactivate() bumps session_version
+  // and AdminGuard re-checks both it and status, so the target's open sessions
+  // stop working on their next request. Self-deactivation is rejected in the service.
+  @Post('admins/:id/deactivate')
+  @AdminRoles('superadmin')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Deactivate an admin account',
+    description:
+      'Soft-deletes the admin and revokes their active sessions. You cannot deactivate your own account. Logged to admin_actions as admin.deactivate.',
+  })
+  @ApiParam({ name: 'id', description: 'Admin UUID', type: 'string' })
+  @ApiResponse({ status: 200, description: 'Updated admin record.' })
+  @ApiResponse({ status: 400, description: 'Invalid UUID, or attempt to deactivate your own account.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin, or not a superadmin.' })
+  @ApiResponse({ status: 404, description: 'Admin not found.' })
+  @ApiResponse({ status: 409, description: 'Admin is already deactivated.' })
+  async deactivateAdmin(@Param('id', new ZodValidationPipe(adminIdSchema)) id: string, @Req() req: AuthedAdminRequest) {
+    const admin = await this.adminAdmins.deactivate(id, req.admin.id);
+    await this.actions.log(req.admin.id, 'admin.deactivate', 'admin', id);
+    return admin;
   }
 
   // --- Payments ---

@@ -56,7 +56,8 @@ export class LinksController {
     description:
       'Creates a new payment link for the authenticated merchant. ' +
       '`merchant_id` is never accepted from the client — it is always derived from the session. ' +
-      'Supplying an `idempotency_key` makes retries safe: the same key returns the original link. ' +
+      'Supplying an `idempotency_key` makes retries safe: the same key with the same request returns the original link. ' +
+      'Reusing a key with a different request is rejected with 409 rather than returning the original link. ' +
       'Optional lifecycle controls: `max_uses` caps the total confirmed payments accepted before ' +
       'the link auto-deactivates; `expires_at` (ISO 8601) sets a hard cutoff time; ' +
       '`reusable: false` deactivates the link after its very first confirmed payment.',
@@ -65,6 +66,7 @@ export class LinksController {
   @ApiResponse({ status: 201, description: 'Payment link created.' })
   @ApiResponse({ status: 400, description: 'Invalid request body.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 409, description: 'idempotency_key was already used with a different request.' })
   create(
     @Body(new ZodValidationPipe(createLinkSchema)) body: z.infer<typeof createLinkSchema>,
     @Req() req: AuthedRequest,

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { NotFoundException } from '@nestjs/common';
+import { ConflictException, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import { LinksService } from './links.service';
 
@@ -54,11 +54,43 @@ describe('LinksService (integration, real Postgres)', () => {
       });
       const second = await links.create({
         merchant_id: merchantId,
-        amount_usdc: '999.00', // different body -- must still return the original, not re-apply this
+        amount_usdc: '2.00', // same body as the first call
         idempotency_key: 'retry-key-1',
       });
       expect(second.id).toBe(first.id);
       expect(second.amount_usdc).toBe(first.amount_usdc);
+
+      const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM links WHERE merchant_id = $1', [merchantId]);
+      expect(rows[0].n).toBe(1);
+    });
+
+    it('treats omitted fields as their defaults when matching a retry', async () => {
+      const merchantId = await seedMerchant();
+      const first = await links.create({ merchant_id: merchantId, amount_usdc: '4.50', idempotency_key: 'retry-defaults' });
+      const second = await links.create({
+        merchant_id: merchantId,
+        amount_usdc: '4.5',
+        currency: 'USDC',
+        reusable: true,
+        idempotency_key: 'retry-defaults',
+      });
+      expect(second.id).toBe(first.id);
+    });
+
+    it('rejects a reused idempotency_key whose request differs from the original with a 409', async () => {
+      const merchantId = await seedMerchant();
+      await links.create({
+        merchant_id: merchantId,
+        amount_usdc: '5.00',
+        idempotency_key: 'retry-key-mismatch',
+      });
+
+      await expect(
+        links.create({ merchant_id: merchantId, amount_usdc: '50.00', idempotency_key: 'retry-key-mismatch' }),
+      ).rejects.toBeInstanceOf(ConflictException);
+      await expect(
+        links.create({ merchant_id: merchantId, amount_usdc: '5.00', currency: 'EURC', idempotency_key: 'retry-key-mismatch' }),
+      ).rejects.toBeInstanceOf(ConflictException);
 
       const { rows } = await pool.query('SELECT COUNT(*)::int AS n FROM links WHERE merchant_id = $1', [merchantId]);
       expect(rows[0].n).toBe(1);

@@ -17,7 +17,7 @@ const loginSchema = z.object({
 });
 
 // Same bcrypt 72-byte cap as auth.controller.ts's passwordSchema.
-const passwordSchema = z
+export const passwordSchema = z
   .string()
   .min(8, 'password must be at least 8 characters')
   .refine((p) => Buffer.byteLength(p, 'utf8') <= 72, 'password must be 72 bytes or fewer');
