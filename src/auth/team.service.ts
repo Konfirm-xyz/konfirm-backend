@@ -16,6 +16,7 @@ import { resolveSessionSecret } from '../common/secrets';
 import { buildAppUrl } from '../common/app-url';
 import { MAILER, Mailer } from '../mail/mailer';
 import { normalizeEmail, MerchantClaims } from './auth.service';
+import { memberLoginAttempts } from '../common/login-attempts';
 
 const JWT_SECRET = resolveSessionSecret('JWT_SECRET', 'dev-only-insecure-secret-change-me');
 const TOKEN_TTL = '30d';
@@ -181,6 +182,10 @@ export class TeamService {
     password: string,
   ): Promise<{ token: string; member: Omit<MerchantClaims, 'sv'> }> {
     email = normalizeEmail(email);
+    // Per-account lockout, same as owner login (#430).
+    const account = `member:${email}`;
+    memberLoginAttempts.assertNotLocked(account);
+
     const { rows } = await pool.query(
       `SELECT mm.id, mm.merchant_id, mm.email, mm.name, mm.role,
               mm.password_hash, mm.session_version,
@@ -194,6 +199,7 @@ export class TeamService {
     const invalid = () => new UnauthorizedException('invalid email or password');
     if (rows.length === 0) {
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+      memberLoginAttempts.recordFailure(account);
       throw invalid();
     }
 
@@ -203,7 +209,10 @@ export class TeamService {
     // flow uses team-specific tokens, not email-only logins, for that case.
     const row = rows[0];
     const ok = await bcrypt.compare(password, row.password_hash);
-    if (!ok) throw invalid();
+    if (!ok) {
+      memberLoginAttempts.recordFailure(account);
+      throw invalid();
+    }
 
     if (row.merchant_status === 'suspended') {
       throw new ForbiddenException('this account has been suspended — contact support');
@@ -218,6 +227,7 @@ export class TeamService {
       role: row.role,
     };
     const token = this.issueToken(claims, row.session_version);
+    memberLoginAttempts.recordSuccess(account);
     const { sv: _sv, ...member } = { ...claims, sv: row.session_version };
     return { token, member };
   }

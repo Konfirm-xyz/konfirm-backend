@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Injectable, SetMetadata, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable, SetMetadata, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
 import { pool } from '../db/pool';
@@ -56,7 +56,9 @@ export class AdminGuard implements CanActivate {
       context.getClass(),
     ]);
     if (allowed && allowed.length > 0 && !allowed.includes(admin.role)) {
-      throw new UnauthorizedException('your admin role does not permit this action');
+      // 403, not 401: the session is valid, the role just isn't permitted.
+      // A 401 would read to clients as "you've been logged out".
+      throw new ForbiddenException('your admin role does not permit this action');
     }
 
     req.admin = admin;

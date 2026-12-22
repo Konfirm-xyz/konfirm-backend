@@ -81,3 +81,4 @@ export class LoginAttemptLimiter {
 // share a counter.
 export const merchantLoginAttempts = new LoginAttemptLimiter();
 export const adminLoginAttempts = new LoginAttemptLimiter();
+export const memberLoginAttempts = new LoginAttemptLimiter();

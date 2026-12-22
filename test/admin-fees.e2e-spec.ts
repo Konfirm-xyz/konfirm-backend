@@ -129,23 +129,23 @@ describe('admin role scoping (e2e)', () => {
     await request(app.getHttpServer())
       .get('/admin/compliance/blocked-addresses')
       .set('Cookie', supportCookie)
-      .expect(401);
+      .expect(403);
     await request(app.getHttpServer())
       .post('/admin/compliance/blocked-addresses')
       .set('Cookie', supportCookie)
       .send({ stellar_address: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF', reason: 'role test' })
-      .expect(401);
+      .expect(403);
     await request(app.getHttpServer())
       .delete('/admin/compliance/blocked-addresses/00000000-0000-0000-0000-000000000000')
       .set('Cookie', supportCookie)
-      .expect(401);
+      .expect(403);
   });
 
   it('blocks a support admin from treasury, treasury-settlements, and facilitator routes', async () => {
-    await request(app.getHttpServer()).get('/admin/treasury/status').set('Cookie', supportCookie).expect(401);
-    await request(app.getHttpServer()).get('/admin/treasury/settlements').set('Cookie', supportCookie).expect(401);
-    await request(app.getHttpServer()).get('/admin/facilitator/status').set('Cookie', supportCookie).expect(401);
-    await request(app.getHttpServer()).post('/admin/facilitator/resume').set('Cookie', supportCookie).expect(401);
+    await request(app.getHttpServer()).get('/admin/treasury/status').set('Cookie', supportCookie).expect(403);
+    await request(app.getHttpServer()).get('/admin/treasury/settlements').set('Cookie', supportCookie).expect(403);
+    await request(app.getHttpServer()).get('/admin/facilitator/status').set('Cookie', supportCookie).expect(403);
+    await request(app.getHttpServer()).post('/admin/facilitator/resume').set('Cookie', supportCookie).expect(403);
   });
 
   it('still lets a support admin reach merchant and payment routes', async () => {
