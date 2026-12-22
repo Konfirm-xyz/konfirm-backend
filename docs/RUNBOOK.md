@@ -100,8 +100,9 @@ real until confirmed" design means a stalled reconciler makes real money look li
 ps aux | grep "konfirm-reconciler watch"
 psql -tAc "SELECT * FROM reconciler_state;" konfirm_dev
 ```
-Compare `updated_at` on the cursor row against the current time — if it hasn't moved in longer than
-the poll interval (default 3s) times a large margin, the reconciler isn't running or is stuck.
+Compare `updated_at` on the `heartbeat:<merchant_id>` rows against the current time — each active merchant's
+poll loop stamps its heartbeat after every successful poll, so one that hasn't moved in several minutes is
+stuck (the watchdog names it). The `cursor` row only moves on payments, so a quiet cursor alone means nothing.
 
 **Respond:**
 - If the process isn't running at all: restart it (`watch` now polls continuously until `max_polls` or

@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import * as bcrypt from 'bcryptjs';
@@ -605,38 +606,72 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
     });
   });
 
-  describe('reconciler: cursor can only move backward', () => {
-    let originalCursor: string;
+  describe('reconciler: cursor can only move backward, per merchant', () => {
+    // watch-all stores one row per merchant under `cursor:<merchant_id>`; the
+    // legacy single 'cursor' row is not what the reconciler reads any more.
+    const watchedMerchantId = randomUUID();
+    const unwatchedMerchantId = randomUUID();
+    const watchedKey = `cursor:${watchedMerchantId}`;
+    const unwatchedKey = `cursor:${unwatchedMerchantId}`;
+    let legacyBefore: { value: string } | undefined;
 
     beforeAll(async () => {
-      const res = await request(app.getHttpServer()).get('/admin/reconciler/status').set('Cookie', adminCookie).expect(200);
-      originalCursor = res.body.value;
+      await pool.query(
+        `INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, '1000', NOW())
+         ON CONFLICT (key) DO UPDATE SET value = '1000', updated_at = NOW()`,
+        [watchedKey],
+      );
+      legacyBefore = (await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`)).rows[0];
     });
 
     afterAll(async () => {
-      // Restore whatever was there before this suite touched it — this is
-      // a single shared, global row, not scoped to this test's own data.
-      await pool.query(`UPDATE reconciler_state SET value = $1 WHERE key = 'cursor'`, [originalCursor]);
+      // Scoped to this test's own generated merchant ids only.
+      await pool.query(`DELETE FROM reconciler_state WHERE key = ANY($1)`, [[watchedKey, unwatchedKey]]);
+    });
+
+    it('status lists per-merchant cursors with merchant id, value and updated_at', async () => {
+      const res = await request(app.getHttpServer()).get('/admin/reconciler/status').set('Cookie', adminCookie).expect(200);
+      const row = res.body.find((r: { merchant_id: string }) => r.merchant_id === watchedMerchantId);
+      expect(row).toMatchObject({ merchant_id: watchedMerchantId, key: watchedKey, value: '1000' });
+      expect(row.updated_at).toBeDefined();
+    });
+
+    it('requires a merchant id', async () => {
+      await request(app.getHttpServer()).post('/admin/reconciler/rewind').set('Cookie', adminCookie).send({ cursor: '500' }).expect(400);
+      await request(app.getHttpServer())
+        .post('/admin/reconciler/rewind')
+        .set('Cookie', adminCookie)
+        .send({ merchant_id: 'not-a-uuid', cursor: '500' })
+        .expect(400);
     });
 
     it('rejects a non-numeric, non-"now" value outright', async () => {
       await request(app.getHttpServer())
         .post('/admin/reconciler/rewind')
         .set('Cookie', adminCookie)
-        .send({ cursor: 'not-a-real-cursor' })
+        .send({ merchant_id: watchedMerchantId, cursor: 'not-a-real-cursor' })
         .expect(400);
     });
 
-    it('accepts moving to a real position (from "now" or backward)', async () => {
-      await request(app.getHttpServer()).post('/admin/reconciler/rewind').set('Cookie', adminCookie).send({ cursor: '1000' }).expect(201);
-      await request(app.getHttpServer()).post('/admin/reconciler/rewind').set('Cookie', adminCookie).send({ cursor: '500' }).expect(201);
-    });
-
-    it('rejects jumping forward past the current position', async () => {
+    it('rewinds the named merchant\'s own row and leaves the legacy cursor row alone', async () => {
       const res = await request(app.getHttpServer())
         .post('/admin/reconciler/rewind')
         .set('Cookie', adminCookie)
-        .send({ cursor: '999999999' })
+        .send({ merchant_id: watchedMerchantId, cursor: '500' })
+        .expect(201);
+      expect(res.body).toMatchObject({ merchant_id: watchedMerchantId, key: watchedKey, previous: '1000', value: '500' });
+
+      const row = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [watchedKey]);
+      expect(row.rows[0].value).toBe('500');
+      const legacyAfter = (await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`)).rows[0];
+      expect(legacyAfter).toEqual(legacyBefore);
+    });
+
+    it('rejects jumping forward past the merchant\'s current position', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/admin/reconciler/rewind')
+        .set('Cookie', adminCookie)
+        .send({ merchant_id: watchedMerchantId, cursor: '999999999' })
         .expect(400);
       expect(res.body.message).toMatch(/backward/);
     });
@@ -645,9 +680,19 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
       const res = await request(app.getHttpServer())
         .post('/admin/reconciler/rewind')
         .set('Cookie', adminCookie)
-        .send({ cursor: 'now' })
+        .send({ merchant_id: watchedMerchantId, cursor: 'now' })
         .expect(400);
       expect(res.body.message).toMatch(/skips every unprocessed payment/);
+    });
+
+    it('a merchant with no cursor row yet starts from "now" and gets its own row written', async () => {
+      await request(app.getHttpServer())
+        .post('/admin/reconciler/rewind')
+        .set('Cookie', adminCookie)
+        .send({ merchant_id: unwatchedMerchantId, cursor: '42' })
+        .expect(201);
+      const row = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [unwatchedKey]);
+      expect(row.rows[0].value).toBe('42');
     });
   });
 

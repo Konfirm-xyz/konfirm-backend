@@ -402,6 +402,11 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
 
         match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks, &mut in_flight).await {
             Ok(_found) => {
+                // Liveness signal for the watchdog. Only on success: a
+                // merchant whose polls keep failing should look stale.
+                if let Err(err) = store.record_heartbeat_for_merchant(merchant_id).await {
+                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to record heartbeat");
+                }
                 failures.reset();
                 // watch-all runs indefinitely, unlike watch()'s bounded
                 // run which only ever drains this Vec once at the very

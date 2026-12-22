@@ -17,22 +17,41 @@ function assertNotForward(current: string, target: string): void {
   }
 }
 
+// `watch-all` (the production entrypoint) stores one row per merchant under
+// `cursor:<merchant_id>` (reconciler/src/store.rs). The legacy single `'cursor'`
+// row is only read by the old single-merchant `watch` command, so this service
+// works exclusively on per-merchant rows.
+const MERCHANT_CURSOR_KEY_PREFIX = 'cursor:';
+
 @Injectable()
 export class AdminReconcilerService {
   async status() {
-    const { rows } = await pool.query(`SELECT value, updated_at FROM reconciler_state WHERE key = 'cursor'`);
-    return rows[0] ?? { value: null, updated_at: null };
+    const { rows } = await pool.query(
+      `SELECT key, value, updated_at FROM reconciler_state WHERE key LIKE 'cursor:%' ORDER BY key`,
+    );
+    return rows.map((row) => ({
+      merchant_id: String(row.key).slice(MERCHANT_CURSOR_KEY_PREFIX.length),
+      key: row.key,
+      value: row.value,
+      updated_at: row.updated_at,
+    }));
   }
 
-  async rewind(target: string) {
-    const { rows } = await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`);
+  async rewind(merchantId: string, target: string) {
+    const key = `${MERCHANT_CURSOR_KEY_PREFIX}${merchantId}`;
+    const { rows } = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [key]);
     const current = rows[0]?.value ?? 'now';
     assertNotForward(current, target);
 
+    // Upsert, not UPDATE: a plain UPDATE on a missing row matches nothing and
+    // would report success while changing nothing — the exact silent failure
+    // this endpoint was meant to prevent.
     const { rows: updated } = await pool.query(
-      `UPDATE reconciler_state SET value = $1, updated_at = NOW() WHERE key = 'cursor' RETURNING value, updated_at`,
-      [target],
+      `INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, $2, NOW())
+       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = NOW()
+       RETURNING value, updated_at`,
+      [key, target],
     );
-    return { previous: current, ...updated[0] };
+    return { merchant_id: merchantId, key, previous: current, ...updated[0] };
   }
 }
