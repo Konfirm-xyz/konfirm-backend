@@ -41,7 +41,11 @@ export class FeesController {
     summary: 'List owed fee totals',
     description: 'Returns owed platform fee totals grouped by asset for the authenticated merchant.',
   })
-  @ApiResponse({ status: 200, description: 'Array of { asset_code, amount, payment_count }.' })
+  @ApiResponse({
+    status: 200,
+    description:
+      'Object of { totals: [{ asset_code, asset_issuer, amount, payments }], payments } where payments is the count of owed fee payments.',
+  })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   owed(@Req() req: AuthedRequest) {
     return this.fees.owed(req.merchant.id);
@@ -50,7 +54,7 @@ export class FeesController {
   @Get('settlements')
   @ApiOperation({
     summary: 'List fee settlements',
-    description: 'Returns recent fee settlement records (pending, signed, confirmed, disputed) for the authenticated merchant.',
+    description: 'Returns recent fee settlement records (pending, confirmed, disputed, expired) for the authenticated merchant.',
   })
   @ApiResponse({ status: 200, description: 'Array of settlement records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
@@ -69,8 +73,9 @@ export class FeesController {
   })
   @ApiBody(zodBody(createSettlementSchema ?? z.object({}), 'Create settlement request (optional partial selection)'))
   @ApiResponse({ status: 201, description: 'Settlement record with unsigned XDR.' })
-  @ApiResponse({ status: 400, description: 'Validation error or no owed fees.' })
+  @ApiResponse({ status: 400, description: 'Validation error.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 404, description: 'No owed fees to settle.' })
   create(
     @Req() req: AuthedRequest,
     @Body(new ZodValidationPipe(createSettlementSchema)) body: z.infer<typeof createSettlementSchema> = {},
@@ -97,6 +102,7 @@ export class FeesController {
   @ApiResponse({ status: 400, description: 'Invalid settlement ID or XDR mismatch.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   @ApiResponse({ status: 404, description: 'Settlement not found or not owned by this merchant.' })
+  @ApiResponse({ status: 409, description: 'Settlement already submitted or in a non-submittable state.' })
   submit(
     @Req() req: AuthedRequest,
     @Param('id') id: string,
@@ -116,9 +122,10 @@ export class FeesController {
   })
   @ApiParam({ name: 'id', description: 'Settlement UUID', type: 'string' })
   @ApiResponse({ status: 201, description: 'Settlement marked as disputed.' })
-  @ApiResponse({ status: 400, description: 'Invalid settlement ID or settlement already submitted.' })
+  @ApiResponse({ status: 400, description: 'Invalid settlement ID.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   @ApiResponse({ status: 404, description: 'Settlement not found or not owned by this merchant.' })
+  @ApiResponse({ status: 409, description: 'Settlement already submitted and cannot be disputed.' })
   dispute(@Req() req: AuthedRequest, @Param('id') id: string) {
     if (!isUuid(id)) throw new BadRequestException('invalid settlement id');
     return this.fees.disputeSettlement(req.merchant.id, id);

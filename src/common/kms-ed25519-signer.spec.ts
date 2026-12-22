@@ -101,6 +101,30 @@ describe('createKmsEd25519Signer', () => {
     // so a populated signatures array is the correctness check (as above).
   });
 
+  it('signs an auth-entry preimage the same way basicNodeSigner does: sign(sha256(preimage)) (#465)', async () => {
+    const keypair = Keypair.random();
+    mockKmsFor(keypair);
+    const signer = await createKmsEd25519Signer('test-key-id');
+    const preimage = Buffer.from('auth-entry-preimage-bytes');
+
+    const { signedAuthEntry, signerAddress, error } = await signer.signAuthEntry(preimage.toString('base64'));
+
+    expect(error).toBeUndefined();
+    expect(signerAddress).toBe(keypair.publicKey());
+    const digest = require('node:crypto').createHash('sha256').update(preimage).digest();
+    expect(keypair.verify(digest, Buffer.from(signedAuthEntry, 'base64'))).toBe(true);
+  });
+
+  it('returns an error result rather than throwing when KMS fails during signAuthEntry', async () => {
+    const keypair = Keypair.random();
+    mockKmsFor(keypair);
+    const signer = await createKmsEd25519Signer('test-key-id');
+    send.mockRejectedValue(new Error('kms down'));
+
+    const res = await signer.signAuthEntry(Buffer.from('x').toString('base64'));
+    expect(res.error?.message).toContain('kms down');
+  });
+
   it('fails closed with an error result, not a thrown exception, when networkPassphrase is missing', async () => {
     const keypair = Keypair.random();
     mockKmsFor(keypair);
@@ -170,12 +194,5 @@ describe('createKmsEd25519Signer', () => {
 
     const result = await signer.signTransaction(tx.toXDR(), { networkPassphrase: NETWORK_PASSPHRASE });
     expect(result.error?.message).toMatch(/unexpected Ed25519 signature length.*63.*64/);
-  });
-
-  it('signAuthEntry throws rather than silently producing an invalid result, since it has no real implementation yet', async () => {
-    const keypair = Keypair.random();
-    mockKmsFor(keypair);
-    const signer = await createKmsEd25519Signer('test-key-id');
-    await expect(signer.signAuthEntry('irrelevant')).rejects.toThrow('no implementation yet');
   });
 });

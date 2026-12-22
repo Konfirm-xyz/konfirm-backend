@@ -68,12 +68,9 @@ export interface AttestPaymentResult {
 //
 // This is also the first live call site in this codebase for
 // getFacilitatorSigner()'s signAuthEntry path. The KMS-backed signer
-// (kms-ed25519-signer.ts) has that as a documented, intentional throw --
-// "no live call site... yet" -- so this feature works today against the
-// active raw-key signer (createEd25519Signer's real basicNodeSigner-backed
-// implementation) but is a new, real blocker on the facilitator-key
-// hardening's Phase 1 KMS cutover until signAuthEntry is actually
-// implemented there.
+// (kms-ed25519-signer.ts) now implements signAuthEntry (issue #465), so the
+// Phase 1 KMS cutover blocker is resolved and this feature works against
+// both the raw-key signer and the KMS-backed signer.
 @Injectable()
 export class PaymentAttestationService {
   private readonly logger = new Logger(PaymentAttestationService.name);
