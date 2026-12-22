@@ -37,3 +37,76 @@ describe('Confirm Email Schema and Controller Route (Issue #227)', () => {
     expect(() => pipe.transform({ token: null })).toThrow(BadRequestException);
   });
 });
+
+describe('AuthService.confirmEmail idempotency (Issue #437)', () => {
+  const validToken = 'a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90';
+
+  function createService(overrides: {
+    consumeResult?: Array<{ merchant_id: string }>;
+    tokenLookup?: { merchant_id: string; used_at: Date | null; expires_at: Date } | null;
+    merchantStatus?: string | null;
+  }) {
+    const query = jest.fn(async (sql: string, params?: unknown[]) => {
+      if (/UPDATE email_verification_tokens/i.test(sql) && /RETURNING/i.test(sql)) {
+        return { rows: overrides.consumeResult ?? [] };
+      }
+      if (/SELECT/i.test(sql) && /email_verification_tokens/i.test(sql)) {
+        return { rows: overrides.tokenLookup ? [overrides.tokenLookup] : [] };
+      }
+      if (/SELECT/i.test(sql) && /merchants/i.test(sql)) {
+        return { rows: overrides.merchantStatus ? [{ status: overrides.merchantStatus }] : [] };
+      }
+      if (/UPDATE merchants/i.test(sql)) {
+        return { rows: [] };
+      }
+      return { rows: [] };
+    });
+    const client = { query, release: jest.fn() };
+    const pool = {
+      query,
+      connect: jest.fn(async () => client),
+    };
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { AuthService } = require('../auth.service');
+    const service = new AuthService(pool as never, {} as never, {} as never, {} as never);
+    return { service, query, client };
+  }
+
+  it('returns { status: active } when re-submitting a used token for an already-active merchant', async () => {
+    const { service } = createService({
+      consumeResult: [],
+      tokenLookup: {
+        merchant_id: 'merchant-1',
+        used_at: new Date(),
+        expires_at: new Date(Date.now() + 60_000),
+      },
+      merchantStatus: 'active',
+    });
+
+    await expect(service.confirmEmail(validToken)).resolves.toEqual({ status: 'active' });
+  });
+
+  it('rejects an expired token with 400', async () => {
+    const { service } = createService({
+      consumeResult: [],
+      tokenLookup: {
+        merchant_id: 'merchant-1',
+        used_at: null,
+        expires_at: new Date(Date.now() - 60_000),
+      },
+      merchantStatus: 'pending',
+    });
+
+    await expect(service.confirmEmail(validToken)).rejects.toThrow(BadRequestException);
+  });
+
+  it('rejects an unknown token with 400', async () => {
+    const { service } = createService({
+      consumeResult: [],
+      tokenLookup: null,
+      merchantStatus: null,
+    });
+
+    await expect(service.confirmEmail(validToken)).rejects.toThrow(BadRequestException);
+  });
+});
