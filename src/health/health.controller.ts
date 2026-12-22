@@ -1,4 +1,4 @@
-import { Controller, Get, HttpCode, ServiceUnavailableException } from '@nestjs/common';
+import { Controller, Get, HttpCode, Logger, ServiceUnavailableException } from '@nestjs/common';
 import { SkipThrottle } from '@nestjs/throttler';
 import { pool } from '../db/pool';
 
@@ -23,12 +23,15 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 @SkipThrottle()
 @Controller('health')
 export class HealthController {
+  private readonly logger = new Logger(HealthController.name);
+
   @Get()
   @HttpCode(200)
   async check(): Promise<{ status: 'ok'; db: 'ok' }> {
     try {
       await withTimeout(pool.query('SELECT 1'), HEALTH_CHECK_TIMEOUT_MS);
-    } catch {
+    } catch (error) {
+      this.logger.error('Health check DB query failed', error instanceof Error ? error.stack : String(error));
       throw new ServiceUnavailableException({ status: 'error', db: 'unreachable' });
     }
     return { status: 'ok', db: 'ok' };
