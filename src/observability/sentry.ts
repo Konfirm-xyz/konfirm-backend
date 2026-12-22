@@ -119,6 +119,10 @@ export function scrubEvent(event: ErrorEvent): ErrorEvent {
   return event;
 }
 
+function parseTracesSampleRate(raw: string | undefined): number {
+  const parsed = Number(raw ?? 0);
+  if (Number.isNaN(parsed)) return 0;
+  return Math.min(1, Math.max(0, parsed));
 // HTTP and navigation breadcrumbs carry full URLs (with token query params).
 export function scrubBreadcrumb(breadcrumb: Breadcrumb): Breadcrumb {
   const isWebCrumb =
@@ -143,7 +147,7 @@ export function initSentry(): void {
   Sentry.init({
     dsn,
     environment: process.env.SENTRY_ENVIRONMENT ?? process.env.NODE_ENV,
-    tracesSampleRate: Number(process.env.SENTRY_TRACES_SAMPLE_RATE ?? 0),
+    tracesSampleRate: parseTracesSampleRate(process.env.SENTRY_TRACES_SAMPLE_RATE),
     beforeSend: (event) => scrubEvent(event),
     beforeBreadcrumb: (breadcrumb) => scrubBreadcrumb(breadcrumb),
   });
