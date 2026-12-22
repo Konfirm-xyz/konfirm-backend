@@ -259,7 +259,7 @@ export class AuthController {
   @UseGuards(AuthGuard)
   @ApiCookieAuth('merchant-session')
   @ApiOperation({ summary: 'List my referrals', description: 'Returns referral records attributed to the current merchant.' })
-  @ApiResponse({ status: 200, description: 'Array of referral records.' })
+  @ApiResponse({ status: 200, description: 'Referral code, promo info and referrals. Each referral has name, created_at, activated and a masked email (e.g. a***@example.com); raw emails are never returned.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   myReferrals(@Req() req: AuthedRequest) {
     return this.auth.myReferrals(req.merchant.id);
