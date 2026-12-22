@@ -266,7 +266,17 @@ async fn watch_all(interval_secs: u64) -> Result<()> {
 
     loop {
         record_tick();
-        let active = store.find_active_merchants().await?;
+        // A transient refresh failure (e.g. a pool acquire timeout during a
+        // Postgres blip) must not tear down every merchant task: keep the
+        // current watchers as-is and retry on the next cycle.
+        let active = match store.find_active_merchants().await {
+            Ok(active) => active,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to refresh active merchant list — keeping existing watchers and retrying");
+                tokio::time::sleep(Duration::from_secs(MERCHANT_REFRESH_SECS)).await;
+                continue;
+            }
+        };
         let active_ids: HashSet<Uuid> = active.iter().map(|(id, _)| *id).collect();
 
         // A suspension takes effect within one refresh cycle, not a
@@ -416,6 +426,19 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
     }
 }
 
+// Horizon's per-account feed mixes every asset-moving op. A payment counts
+// only if it lands in the merchant's account. Path payments (the payer
+// sends a different asset and the destination receives an exact amount)
+// report the destination leg in `to`/`amount`/`asset_*`, so they reuse the
+// same pipeline as a plain payment. Outgoing ops and non-payment ops
+// (create_account, account_merge, ...) are skipped.
+fn is_payment_to_merchant(op: &horizon::PaymentOp, merchant_address: &str) -> bool {
+    matches!(
+        op.op_type.as_str(),
+        "payment" | "path_payment_strict_send" | "path_payment_strict_receive"
+    ) && op.to.as_deref() == Some(merchant_address)
+}
+
 // Consecutive failures on the same op before the supervisor gives up on it.
 // Low enough that a permanently bad op can't stall a merchant for long, high
 // enough that a few transient Horizon errors on one op don't skip a real payment.
@@ -505,8 +528,12 @@ async fn poll_once(
 
     for op in &ops {
         *in_flight = Some(op.clone());
-        if op.op_type != "payment" {
+        if !is_payment_to_merchant(op, merchant_address) {
             *cursor = op.paging_token.clone();
+            // Persisted here too, not only after a matched payment: a batch
+            // of nothing but skipped ops would otherwise never advance the
+            // stored cursor, so the same ops are re-fetched after a restart.
+            cursor_key.set(store, cursor).await?;
             continue;
         }
 
@@ -530,19 +557,21 @@ async fn poll_once(
             )
         });
 
-        let Some(muxed_id) = muxed_id else {
-            tracing::warn!(paging_token = %op.paging_token, "payment carries no session memo or muxed destination — recording unmatched");
-            *cursor = op.paging_token.clone();
-            continue;
-        };
-
-        let muxed_id = match i64::try_from(muxed_id) {
-            Ok(id) => id,
-            Err(_) => {
-                tracing::warn!(paging_token = %op.paging_token, muxed_id, "muxed id exceeds the signed BIGINT range — recording unmatched");
-                *cursor = op.paging_token.clone();
-                continue;
+        // Money that arrived without a usable session id is still recorded:
+        // muxed_id stays NULL, the link lookup finds nothing, and the verdict
+        // below holds it as 'no_session' so the merchant and an admin can see it.
+        let muxed_id: Option<i64> = match muxed_id {
+            None => {
+                tracing::warn!(paging_token = %op.paging_token, "payment carries no session memo or muxed destination — recording as held (no_session)");
+                None
             }
+            Some(id) => match i64::try_from(id) {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    tracing::warn!(paging_token = %op.paging_token, muxed_id = id, "muxed id exceeds the signed BIGINT range — recording as held (no_session)");
+                    None
+                }
+            },
         };
 
         let (asset_code, asset_issuer): (String, Option<String>) = match op.asset_type.as_deref() {
@@ -648,7 +677,10 @@ async fn poll_once(
         // a reason. A fee that was expected but absent is flagged, not held:
         // the merchant was paid in full.
         let raw_paid: rust_decimal::Decimal = raw_amount.parse().context("horizon returned a non-decimal payment amount")?;
-        let link = store.link_expectation(merchant.id, muxed_id).await?;
+        let link = match muxed_id {
+            Some(id) => store.link_expectation(merchant.id, id).await?,
+            None => None,
+        };
         let verdict_issuer = asset_issuer.as_deref();
         let verdict = verdict::assess(link.as_ref(), raw_paid, &asset_code, verdict_issuer);
 
@@ -673,7 +705,7 @@ async fn poll_once(
             };
         if verdict.status == "held" {
             tracing::warn!(
-                muxed_id,
+                muxed_id = ?muxed_id,
                 tx_hash = %op.transaction_hash,
                 reason = ?verdict.flag_reason,
                 "payment held for review: does not match its session's link"
@@ -704,7 +736,7 @@ async fn poll_once(
 
         if let Some(recorded) = recorded {
             tracing::info!(
-                muxed_id,
+                muxed_id = ?muxed_id,
                 merchant_id = %merchant.id,
                 payer = %payer,
                 raw_amount = %raw_amount,
@@ -720,7 +752,7 @@ async fn poll_once(
                 tracing::warn!(
                     payment_id = %recorded.id,
                     merchant_id = %merchant.id,
-                    muxed_id,
+                    muxed_id = ?muxed_id,
                     tx_hash = %op.transaction_hash,
                     "second payment to an already-paid session — recorded as held (duplicate_session) for review"
                 );
