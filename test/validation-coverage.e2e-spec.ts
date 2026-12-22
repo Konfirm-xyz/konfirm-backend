@@ -419,4 +419,60 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
       expect(res.body.id).toBe(paymentId);
     });
   });
+
+  describe('links: max_uses INT range and expires_at future validation', () => {
+    let merchantCookie: string;
+    const linkMerchantEmail = `merchant-link-val-${Date.now()}@example.com`;
+
+    beforeAll(async () => {
+      const signupRes = await request(app.getHttpServer())
+        .post('/auth/signup')
+        .send({
+          email: linkMerchantEmail,
+          password: 'merchant-password-123',
+          name: 'Link Validation Merchant',
+          stellar_base_address: validStellarAddress,
+        })
+        .expect(201);
+      merchantCookie = signupRes.headers['set-cookie'][0].split(';')[0];
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM links WHERE merchant_id = (SELECT id FROM merchants WHERE email = $1)', [
+        linkMerchantEmail,
+      ]);
+      await pool.query('DELETE FROM merchants WHERE email = $1', [linkMerchantEmail]);
+    });
+
+    it('rejects max_uses above Postgres INT range with 400', async () => {
+      await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', max_uses: 3_000_000_000 })
+        .expect(400);
+
+      await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', max_uses: 2_147_483_648 })
+        .expect(400);
+    });
+
+    it('rejects a past expires_at with 400', async () => {
+      await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', expires_at: '2000-01-01T00:00:00Z' })
+        .expect(400);
+    });
+
+    it('accepts max_uses at INT max and a future expires_at', async () => {
+      const future = new Date(Date.now() + 86_400_000).toISOString();
+      await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', max_uses: 2_147_483_647, expires_at: future })
+        .expect(201);
+    });
+  });
 });

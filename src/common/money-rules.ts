@@ -52,3 +52,15 @@ export function owedFee(amount: string, bps: number, floor = '0'): string {
 export function platformFeeFloor(env: NodeJS.ProcessEnv = process.env): string {
   return env.PLATFORM_FEE_FLOOR || '0';
 }
+
+// Fail fast at boot if PLATFORM_FEE_FLOOR is set to something toStroops()
+// cannot parse, instead of 500ing every checkout and link preview at runtime.
+export function assertPlatformFeeFloorValid(env: NodeJS.ProcessEnv = process.env): void {
+  const value = platformFeeFloor(env);
+  try {
+    toStroops(value);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid PLATFORM_FEE_FLOOR=${JSON.stringify(env.PLATFORM_FEE_FLOOR)}: ${detail}`);
+  }
+}

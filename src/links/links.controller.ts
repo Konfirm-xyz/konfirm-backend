@@ -11,7 +11,7 @@ import { zodBody } from '../common/zod-to-openapi';
 // client-supplied field, which meant any caller who knew or guessed a UUID
 // could create a Link against someone else's account. It now comes only
 // from the authenticated session (req.merchant.id).
-const createLinkSchema = z.object({
+export const createLinkSchema = z.object({
   // A link with amount_usdc = "0" is unpayable: the Stellar SDK rejects
   // Operation.payment({ amount: "0" }), so payers would hit a generic 500.
   // Reject zero (and any non-positive value) at creation time with a 400.

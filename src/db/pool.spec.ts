@@ -2,6 +2,10 @@
 // non-finite fallback paths are the meaningful ones; see the comment in
 // pool.ts for why 0 is intentionally accepted.
 
+import { Logger } from '@nestjs/common';
+import * as sentry from '../observability/sentry';
+import { pool } from './pool';
+
 // envInt is not exported, so we exercise it indirectly by setting env vars
 // and re-importing the module with jest's module-reset helpers.
 
@@ -50,5 +54,33 @@ describe('envInt', () => {
 
   afterEach(() => {
     delete process.env['TEST_ENV_INT'];
+  });
+});
+
+describe('pool error listener', () => {
+  afterAll(async () => {
+    await pool.end();
+  });
+
+  it('registers at least one error listener on the pool', () => {
+    expect(pool.listenerCount('error')).toBeGreaterThanOrEqual(1);
+  });
+
+  it('logs and reports idle client errors to Sentry without throwing', () => {
+    const logSpy = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+    const sentrySpy = jest.spyOn(sentry, 'captureException').mockImplementation(() => undefined);
+    const err = new Error('terminating connection due to administrator command');
+
+    try {
+      expect(() => pool.emit('error', err)).not.toThrow();
+      expect(logSpy).toHaveBeenCalledWith(
+        expect.stringContaining('terminating connection due to administrator command'),
+        err.stack,
+      );
+      expect(sentrySpy).toHaveBeenCalledWith(err);
+    } finally {
+      logSpy.mockRestore();
+      sentrySpy.mockRestore();
+    }
   });
 });

@@ -1,5 +1,5 @@
 import * as vectors from '../../money-rules/vectors.json';
-import { feeStroops, fromStroops, owedFee, platformFeeFloor, toStroops } from './money-rules';
+import { assertPlatformFeeFloorValid, feeStroops, fromStroops, owedFee, platformFeeFloor, toStroops } from './money-rules';
 
 describe('money rules (shared golden vectors)', () => {
   it.each(vectors.vectors.map((v) => [v.name, v] as const))('%s', (_name, v) => {
@@ -60,4 +60,22 @@ describe('platformFeeFloor', () => {
   it('returns "0" when PLATFORM_FEE_FLOOR is an empty string', () => {
     expect(platformFeeFloor({ PLATFORM_FEE_FLOOR: '' })).toBe('0');
   });
+});
+
+describe('assertPlatformFeeFloorValid', () => {
+  it('accepts unset and empty PLATFORM_FEE_FLOOR', () => {
+    expect(() => assertPlatformFeeFloorValid({})).not.toThrow();
+    expect(() => assertPlatformFeeFloorValid({ PLATFORM_FEE_FLOOR: '' })).not.toThrow();
+  });
+
+  it.each(['0', '0.05', '1', '.05', ' 0.10 '])('accepts valid PLATFORM_FEE_FLOOR=%p', (value) => {
+    expect(() => assertPlatformFeeFloorValid({ PLATFORM_FEE_FLOOR: value })).not.toThrow();
+  });
+
+  it.each(['0.05USDC', '$0.1', '1e-2', '-0.5', 'abc', '   '])(
+    'rejects malformed PLATFORM_FEE_FLOOR=%p with a message naming the variable',
+    (value) => {
+      expect(() => assertPlatformFeeFloorValid({ PLATFORM_FEE_FLOOR: value })).toThrow(/PLATFORM_FEE_FLOOR/);
+    },
+  );
 });

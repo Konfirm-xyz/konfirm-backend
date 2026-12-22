@@ -1,4 +1,6 @@
+import { Logger } from '@nestjs/common';
 import { Pool } from 'pg';
+import { captureException } from '../observability/sentry';
 
 // `max` defaults to `pg`'s own default of 10 if DB_POOL_MAX is unset — no
 // behavior change for any deployment that doesn't set it. The knob exists
@@ -34,4 +36,14 @@ export const pool = new Pool({
   // query that runs through this pool, because this UTC pin is applied at
   // connection time before any query executes.
   options: '-c timezone=UTC',
+});
+
+const logger = new Logger('DatabasePool');
+
+// pg.Pool discards a broken idle client on its own, but emits 'error' on
+// the pool itself; without a listener Node treats that as an uncaught
+// exception and installProcessHandlers() exits the whole API process.
+pool.on('error', (err) => {
+  logger.error(`idle postgres client error: ${err.message}`, err.stack);
+  captureException(err);
 });

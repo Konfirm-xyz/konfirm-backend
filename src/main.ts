@@ -12,6 +12,7 @@ import { installProcessHandlers } from './observability/process-handlers';
 import { resolveTrustProxyHops } from './common/trust-proxy';
 import { assertKmsFacilitatorIsSeparateAtBoot, assertSeparateHotKeys } from './common/facilitator-signer';
 import { assertNetworkReady } from './common/stellar-network';
+import { assertPlatformFeeFloorValid } from './common/money-rules';
 import { buildCorsMiddleware } from './common/cors';
 
 async function bootstrap() {
@@ -22,6 +23,7 @@ async function bootstrap() {
   // first settlement.
   await assertKmsFacilitatorIsSeparateAtBoot();
   assertNetworkReady();
+  assertPlatformFeeFloorValid();
   initSentry();
   // After initSentry so Sentry's own handlers capture first; these add the
   // log line and the deliberate exit whether or not SENTRY_DSN is set.

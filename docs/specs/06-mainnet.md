@@ -6,7 +6,7 @@
 ## Where we are
 
 - `STELLAR_NETWORK=mainnet` is supported by the code. The backend loads every identifier it depends on from the environment, and refuses to boot until they're all set (`src/common/stellar-network.ts`, `missingForNetwork`). It also refuses to boot when a set value is not a syntactically valid Stellar strkey of the expected type (`invalidStrkeysForNetwork`): `USDC_ISSUER`, `EURC_ISSUER`, `DEPLOYER_ADDRESS`, `FACILITATOR_ADDRESS` and `COMPLIANCE_CANARY_ADDRESS` must be `G...` account keys; `USDC_SAC_ID`, `X402_USDC_ADDRESS` and the four `*_CONTRACT_ID` values must be `C...` contract IDs. This applies to testnet overrides too. Shape validity is not liveness: before deploy, confirm each contract ID exists on the target network (e.g. `stellar contract info interface --id <C...> --network <testnet|mainnet>`) and that the SAC reports the expected asset.
-- The reconciler reads the same issuer and contract variables.
+- The reconciler reads the same issuer and contract variables and enforces the same fail-fast mainnet guard at startup (`reconciler/src/main.rs`, `assert_network_ready`): when `STELLAR_NETWORK=mainnet`, `HORIZON_URL`, `SOROBAN_RPC_URL`, `USDC_ISSUER`, `EURC_ISSUER`, `COMPLIANCE_CONTRACT_ID`, and `DEPLOYER_ADDRESS` must all be set, and the strkey values are validated via `stellar-strkey`.
 - **Mainnet has never been run.** There are no mainnet contracts, no mainnet issuer values in this repo, and no test against mainnet. Setting the variables makes the process start, which is not the same as the system working.
 
 ## What mainnet needs
@@ -53,7 +53,7 @@
 
 ## Acceptance criteria
 
-- The backend refuses to start on mainnet with any identifier missing (already true).
+- The backend and reconciler both refuse to start on mainnet with any required identifier missing or malformed (already true).
 - A mainnet smoke payment of a few cents is recorded correctly, with the fee owed or collected as expected.
 - Audit findings are closed or formally accepted in writing.
 - The pilot caps are enforced in code, not only in documentation.
