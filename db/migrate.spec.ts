@@ -5,11 +5,11 @@
  * These tests use a real tmpdir with real .sql files and a fake Pool so they
  * exercise the actual file-system logic without touching a database.
  */
-import { mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Pool } from 'pg';
-import { up, down } from './migrate';
+import { up, down, ensureTrackingTable, loadMigrationRenames, assertUniquePrefixes } from './migrate';
 
 // ── Minimal fake Pool ──────────────────────────────────────────────────────
 
@@ -155,5 +155,32 @@ describe('down()', () => {
       sql.startsWith('DELETE FROM schema_migrations'),
     );
     expect(deletes).toHaveLength(0);
+  });
+});
+
+describe('migration renames', () => {
+  it('re-keys tracking rows written under an old name', async () => {
+    const pool = fakePool([]);
+
+    await ensureTrackingTable(pool, { '034_old': '046_new' });
+
+    const updates = (pool.query as jest.Mock).mock.calls
+      .filter(([sql]: [string]) => sql.startsWith('UPDATE schema_migrations'))
+      .map(([, params]: [string, string[]]) => params);
+    expect(updates).toEqual([['034_old', '046_new']]);
+  });
+
+  it('every rename points at a migration file that exists under the new name', () => {
+    const migrationsDir = join(__dirname, 'migrations');
+    const renames = loadMigrationRenames();
+    for (const [oldName, newName] of Object.entries(renames)) {
+      expect(existsSync(join(migrationsDir, `${newName}.up.sql`))).toBe(true);
+      expect(existsSync(join(migrationsDir, `${oldName}.up.sql`))).toBe(false);
+    }
+  });
+
+  it('the real migrations directory has unique prefixes', () => {
+    const files = readdirSync(join(__dirname, 'migrations')).filter((f) => f.endsWith('.up.sql'));
+    expect(() => assertUniquePrefixes(files)).not.toThrow();
   });
 });

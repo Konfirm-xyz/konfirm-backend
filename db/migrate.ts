@@ -262,5 +262,5 @@ if (require.main === module) {
 }
 
 // Exported for the checksum regression test, which drives `up` against a
-// throwaway migrations directory.
-export { up as runUp, verifyAppliedChecksums };
+// throwaway migrations directory and its own database/schema.
+export { up, verifyAppliedChecksums, ensureTrackingTable };

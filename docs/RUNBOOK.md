@@ -136,6 +136,27 @@ runner's non-transactional path:
    pending. Check with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, drop it with
    `DROP INDEX CONCURRENTLY`, then re-run `npm run migrate:up`.
 
+## Renumbering a migration whose prefix collides
+
+`migrate:check` and `migrate:up` refuse to run while two `.up.sql` files share a numeric prefix. To fix
+a collision without touching applied migrations:
+
+1. Pick unused prefixes above the highest existing one. Renumber the later-applied file(s) only; keep
+   the earliest-applied one at its current name. Production's order is
+   `SELECT name, applied_at FROM schema_migrations ORDER BY applied_at;`.
+2. Rename both the `.up.sql` and `.down.sql` with `mv`. Do not edit their contents: the checksum guard
+   compares file bytes, so a content edit would fail every existing database.
+3. Add each `"<old name>": "<new name>"` pair to `db/migration-renames.json`. On the next `up` or
+   `down`, `ensureTrackingTable` re-keys the tracking row in place, so the migration isn't seen as
+   pending and its recorded checksum still matches. Leave the entries in place: an old backup restored
+   later still needs them.
+4. Run `npm run migrate:check`, then run `npm run migrate:up` against a database that has the old names.
+   It should report `up to date — nothing to apply.`
+
+Renaming doesn't change what a database already has, but a fresh database applies files in sorted
+name order, so a renamed file runs after everything below its new prefix. Check that no unrenamed file
+depends on a renamed file's objects first.
+
 ## Verifying migrations against real data (manual, before a risky migration ships)
 
 CI only ever runs `migrate:up` against a fresh, empty database, so backfills and data guards (e.g.
