@@ -186,4 +186,23 @@ describe('AuthService (integration, real Postgres)', () => {
     expect(alertMail).toBeDefined();
     expect(alertMail?.text).toContain(newEmail);
   });
+
+  it('sends a security alert with old and new addresses when updateStellarAddress succeeds', async () => {
+    const email = freshEmail();
+    const oldAddress = 'GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB';
+    const newAddress = 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGSNFHEYVXM3XOJMDS674JZ';
+    const { merchant } = await auth.signup(
+      email,
+      'valid-secret-password-123',
+      'Stellar Alert Test',
+      oldAddress,
+    );
+
+    await auth.updateStellarAddress(merchant.id, newAddress);
+
+    const alertMail = sentMails.find((m) => m.to === email && m.subject.includes('Security Alert'));
+    expect(alertMail).toBeDefined();
+    expect(alertMail?.text).toContain(oldAddress);
+    expect(alertMail?.text).toContain(newAddress);
+  });
 });
