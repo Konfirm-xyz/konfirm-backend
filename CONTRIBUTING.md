@@ -2,7 +2,7 @@
 
 ## Local setup
 
-Use Node.js 20+ and PostgreSQL 15+. You can start a local PostgreSQL instance with one command using Docker:
+Use Node.js 22+ and PostgreSQL 15+. You can start a local PostgreSQL instance with one command using Docker:
 
 ```bash
 docker compose up -d
