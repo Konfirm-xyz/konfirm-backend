@@ -36,7 +36,9 @@ jobs:
           git init -q .
           git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
           git fetch -q --no-tags --depth=1 origin "$BASE_SHA" "$HEAD_SHA"
-          changed=$(git diff --name-only "$BASE_SHA" "$HEAD_SHA")
+          # --diff-filter=d drops deleted paths: removing a forbidden file is
+          # cleanup, not ownership of that path. Adds/modifies/renames still fail.
+          changed=$(git diff --name-only --diff-filter=d "$BASE_SHA" "$HEAD_SHA")
           echo "Changed files:"
           echo "$changed"
           offenders=$(echo "$changed" | grep -E "$FORBIDDEN" || true)

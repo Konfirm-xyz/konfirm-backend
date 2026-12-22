@@ -248,8 +248,13 @@ export class PaymentAttestationSweeperService {
 
   private async notifyConfirmed(paymentId: string): Promise<void> {
     try {
-      const { rows } = await pool.query<{ email: string | null; amount_usdc: string; asset_code: string }>(
-        `SELECT m.email, p.amount_usdc, p.asset_code
+      const { rows } = await pool.query<{
+        email: string | null;
+        amount_usdc: string;
+        asset_code: string;
+        fx_rate_to_usd: string | null;
+      }>(
+        `SELECT m.email, p.amount_usdc, p.asset_code, p.fx_rate_to_usd
          FROM payments p
          JOIN merchants m ON m.id = p.merchant_id
          WHERE p.id = $1`,
@@ -257,11 +262,15 @@ export class PaymentAttestationSweeperService {
       );
       const row = rows[0];
       if (!row?.email) return;
+      // For non-USDC payments the reconciler stores amount_usdc as the USD
+      // equivalent (fx_rate_to_usd is set), so label it USD rather than the
+      // paid asset -- the native amount isn't persisted to recover.
+      const isConverted = row.fx_rate_to_usd !== null;
       await this.mailer.send(
         paymentConfirmedMail({
           merchantEmail: row.email,
           amount: row.amount_usdc,
-          currency: row.asset_code,
+          currency: isConverted ? 'USD' : row.asset_code,
           reference: paymentId,
         }),
       );

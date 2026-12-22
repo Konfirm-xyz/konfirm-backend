@@ -150,7 +150,7 @@ DATABASE_URL=postgres://you@localhost:5432/konfirm_dev \
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `seed-merchant` | `seed-merchant <stellar_address> <email> [name]` | Create/update a merchant row directly (bypasses signup — useful for scripted setup) |
+| `seed-merchant` | `seed-merchant <stellar_address> <email> [name] [--force]` | Create a merchant row directly (bypasses signup — useful for scripted setup). Exits with an error if a merchant with that email already exists. `--force` overwrites that merchant's payout address (logged at `warn` with the old and new address). Refuses to run when `NODE_ENV` or `RECONCILER_ENV` is `production` unless `--force` is passed. |
 | `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to this address and record confirmed ones |
 | `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the Horizon paging cursor — a deliberate recovery/replay escape hatch, not a routine command |
 

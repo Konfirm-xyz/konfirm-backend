@@ -10,7 +10,7 @@ use horizon::{HorizonClient, PaymentOp};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::{Merchant, Store};
+use store::{Merchant, SeedOutcome, Store};
 use uuid::Uuid;
 
 const HORIZON_TESTNET_DEFAULT: &str = "https://horizon-testnet.stellar.org";
@@ -91,6 +91,15 @@ fn platform_fee_address() -> Option<String> {
     std::env::var("PLATFORM_FEE_ADDRESS").ok()
 }
 
+// Either env var marking this a production deployment. Only used to gate
+// `seed-merchant`, which is a scripting convenience and must not run against
+// production data without an explicit --force.
+fn is_production() -> bool {
+    ["NODE_ENV", "RECONCILER_ENV"]
+        .iter()
+        .any(|key| std::env::var(key).is_ok_and(|v| v.trim().eq_ignore_ascii_case("production")))
+}
+
 fn database_url() -> String {
     std::env::var("DATABASE_URL")
         .unwrap_or_else(|_| "postgres:///konfirm_dev".to_string())
@@ -103,16 +112,31 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("seed-merchant") => {
-            let stellar_address = args
-                .get(2)
-                .expect("usage: seed-merchant <stellar_base_address> <email> <name>");
-            let email = args.get(3).expect("email required");
-            let name = args.get(4).cloned().unwrap_or_else(|| "Demo Merchant".to_string());
+            let force = args.iter().skip(2).any(|a| a == "--force");
+            let positional: Vec<&String> = args.iter().skip(2).filter(|a| a.as_str() != "--force").collect();
+            let stellar_address = positional
+                .first()
+                .expect("usage: seed-merchant <stellar_base_address> <email> [name] [--force]")
+                .as_str();
+            let email = positional.get(1).expect("email required").as_str();
+            let name = positional.get(2).map(|s| s.to_string()).unwrap_or_else(|| "Demo Merchant".to_string());
+            if is_production() && !force {
+                bail!("refusing to seed-merchant with NODE_ENV/RECONCILER_ENV=production without --force");
+            }
             let store = Store::connect(&database_url()).await?;
-            let merchant = store
-                .upsert_merchant_by_stellar_address(stellar_address, email, &name)
-                .await?;
-            tracing::info!(merchant_id = %merchant.id, stellar_address, fee_bps = merchant.fee_bps, "merchant seeded in Postgres");
+            match store.seed_merchant(stellar_address, email, &name, force).await? {
+                SeedOutcome::Created(merchant) => {
+                    tracing::info!(merchant_id = %merchant.id, stellar_address, fee_bps = merchant.fee_bps, "merchant seeded in Postgres");
+                }
+                SeedOutcome::Overwritten { merchant, previous_address } => {
+                    tracing::warn!(
+                        merchant_id = %merchant.id,
+                        old_stellar_address = ?previous_address,
+                        new_stellar_address = stellar_address,
+                        "--force: overwrote existing merchant's payout address"
+                    );
+                }
+            }
             Ok(())
         }
         Some("watch") => {
