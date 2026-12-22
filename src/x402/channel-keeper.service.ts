@@ -4,6 +4,7 @@ import { pool } from '../db/pool';
 import { getFacilitatorSigner } from '../common/facilitator-signer';
 import { ChannelService, FacilitatorCallResult } from './channel.service';
 import { captureException } from '../observability/sentry';
+import { runCronJob } from '../observability/cron-job';
 
 // The on-chain channel contract was deployed with challenge_period_secs =
 // 86400 (24h) — see konfirm-contracts/README.md. There's no on-chain getter
@@ -105,31 +106,31 @@ export class ChannelKeeperService {
 
   @Cron('*/2 * * * *')
   async sweep(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        KEEPER_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        // Another sweep — or another api replica — is already running.
-        // Never overlap; see the plan's explicit crash-safety requirement.
-        return;
-      }
+    await runCronJob('channel-keeper-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.sweepCheckpointsDue();
-        await this.sweepFinalizeDue();
-        await this.sweepWatchtower();
-        await this.sweepIdleClose();
-        await this.logIdleChannels();
-        await this.logStuckChannels();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          KEEPER_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          // Another sweep — or another api replica — is already running.
+          // Never overlap; see the plan's explicit crash-safety requirement.
+          return;
+        }
+        try {
+          await this.sweepCheckpointsDue();
+          await this.sweepFinalizeDue();
+          await this.sweepWatchtower();
+          await this.sweepIdleClose();
+          await this.logIdleChannels();
+          await this.logStuckChannels();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [KEEPER_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [KEEPER_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   // Any open channel with an unsettled claim gets checkpointed every

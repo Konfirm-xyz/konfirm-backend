@@ -20,6 +20,7 @@ import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExc
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
 import { toStroops, fromStroops } from '../common/money-rules';
+import { runCronJob } from '../observability/cron-job';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // admin-treasury.service.ts and @x402/stellar's own ExactStellarScheme use.
@@ -84,25 +85,25 @@ export class FacilitatorSweepService {
       return;
     }
 
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        SWEEP_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        // Another sweep -- or another api replica -- is already running.
-        return;
-      }
+    await runCronJob('facilitator-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doSweep(Number(minUsdcRaw));
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          SWEEP_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          // Another sweep -- or another api replica -- is already running.
+          return;
+        }
+        try {
+          await this.doSweep(Number(minUsdcRaw));
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
   private async doSweep(minUsdc: number): Promise<void> {

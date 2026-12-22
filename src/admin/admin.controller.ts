@@ -351,6 +351,29 @@ export class AdminController {
     return { ok: true };
   }
 
+  @Delete('merchants/:id/team/invites/:inviteId')
+  @HttpCode(200)
+  @ApiOperation({
+    summary: 'Revoke a pending team invite (admin)',
+    description:
+      'Cancels an open invite so its link can no longer be accepted. ' +
+      'Use this alongside member removal when a compromised owner has invited an attacker. Logged to admin_actions.',
+  })
+  @ApiParam({ name: 'id', description: 'Merchant UUID', type: 'string' })
+  @ApiParam({ name: 'inviteId', description: 'member_invites UUID', type: 'string' })
+  @ApiResponse({ status: 200, description: '{ ok: true }' })
+  @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
+  @ApiResponse({ status: 404, description: 'Invite not found, already accepted, revoked, or expired.' })
+  async adminRevokeTeamInvite(
+    @Param('id') merchantId: string,
+    @Param('inviteId') inviteId: string,
+    @Req() req: AuthedAdminRequest,
+  ) {
+    await this.adminTeam.revokeInvite(merchantId, inviteId);
+    await this.actions.log(req.admin.id, 'merchant.team.revoke-invite', 'merchant', merchantId, { inviteId });
+    return { ok: true };
+  }
+
   // --- Payments ---
 
   @Get('payments')

@@ -125,7 +125,7 @@ export class TeamService {
   ): Promise<{ token: string; member: Omit<MerchantClaims, 'sv'> }> {
     const { rows } = await pool.query(
       `UPDATE member_invites SET accepted_at = NOW()
-       WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE token_hash = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        RETURNING id, merchant_id, email, role, invited_by`,
       [sha256(rawToken)],
     );
@@ -271,11 +271,33 @@ export class TeamService {
     const { rows } = await pool.query(
       `SELECT id, email, role, expires_at, created_at
        FROM member_invites
-       WHERE merchant_id = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE merchant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        ORDER BY created_at DESC`,
       [merchantId],
     );
     return rows;
+  }
+
+  // Revoke an open invite so its link can no longer be accepted. Owner-only,
+  // like invite/removeMember. Only unaccepted, unexpired, not-yet-revoked
+  // invites for this merchant match; anything else is a 404.
+  async revokeInvite(actingMemberId: string, merchantId: string, inviteId: string): Promise<void> {
+    const { rows: actorRows } = await pool.query(
+      `SELECT role FROM merchant_members WHERE id = $1 AND merchant_id = $2`,
+      [actingMemberId, merchantId],
+    );
+    if (!actorRows[0]) throw new ForbiddenException('member not found');
+    if (actorRows[0].role !== 'owner') {
+      throw new ForbiddenException('only owners can revoke team invites');
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE member_invites SET revoked_at = NOW()
+       WHERE id = $1 AND merchant_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+       RETURNING id`,
+      [inviteId, merchantId],
+    );
+    if (rows.length === 0) throw new NotFoundException('invite not found');
   }
 
   // One-time bootstrap for merchants who signed up via the standard signup

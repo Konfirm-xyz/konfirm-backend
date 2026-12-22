@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { MAILER, Mailer } from '../mail/mailer';
+import { runCronJob } from '../observability/cron-job';
 
 // ---------------------------------------------------------------------------
 // Referral reward constants
@@ -100,7 +101,7 @@ export class ReferralRewardsService {
 
   @Cron('*/5 * * * *')
   async sweep(): Promise<void> {
-    try {
+    await runCronJob('referral-rewards-sweep', this.logger, async () => {
       // Step 1 — Atomic claim.
       //
       // Only a referral row that:
@@ -137,9 +138,7 @@ export class ReferralRewardsService {
       for (const { id, referrer_id: referrerId } of claimed) {
         await this.grantReward(referrerId, id);
       }
-    } catch (err) {
-      this.logger.error(`referral rewards sweep failed: ${err}`);
-    }
+    });
   }
 
   private async grantReward(referrerId: string, referralId: string): Promise<void> {

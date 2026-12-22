@@ -394,6 +394,31 @@ export class AuthController {
     return { ok: true };
   }
 
+  @Delete('team/invites/:id')
+  @HttpCode(200)
+  @UseGuards(AuthGuard)
+  @ApiCookieAuth('merchant-session')
+  @ApiOperation({
+    summary: 'Revoke a pending team invite',
+    description:
+      'Only owners can revoke. The invite link stops working immediately; ' +
+      'accepting it afterwards fails the same way an expired invite does.',
+  })
+  @ApiParam({ name: 'id', description: 'member_invites UUID', type: 'string' })
+  @ApiResponse({ status: 200, description: 'Invite revoked. Returns { ok: true }.' })
+  @ApiResponse({ status: 400, description: 'Bootstrap owner row required first.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 403, description: 'Only owners can revoke invites.' })
+  @ApiResponse({ status: 404, description: 'Invite not found, already accepted, revoked, or expired.' })
+  async revokeTeamInvite(@Param('id') inviteId: string, @Req() req: AuthedRequest) {
+    const actingMemberId = req.merchant.member_id;
+    if (!actingMemberId) {
+      throw new BadRequestException('bootstrap your team owner row first via POST /auth/team/bootstrap-owner before managing invites');
+    }
+    await this.team.revokeInvite(actingMemberId, req.merchant.id, inviteId);
+    return { ok: true };
+  }
+
   @Post('team/login')
   @HttpCode(200)
   @Throttle({ default: { limit: 10, ttl: 60_000 } })

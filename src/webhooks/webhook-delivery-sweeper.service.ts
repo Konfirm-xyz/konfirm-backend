@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { WebhooksService } from './webhooks.service';
+import { runCronJob } from '../observability/cron-job';
 
 // Arbitrary but stable pg_advisory_lock key, namespaced away from the other
 // sweepers (402_001..402_004). Same double-sweep-across-replicas guard as
@@ -17,21 +18,21 @@ export class WebhookDeliverySweeperService {
 
   @Cron('*/1 * * * *')
   async sweep(): Promise<void> {
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        WEBHOOK_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) return;
+    await runCronJob('webhook-delivery-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.webhooks.deliverDue();
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          WEBHOOK_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) return;
+        try {
+          await this.webhooks.deliverDue();
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [WEBHOOK_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [WEBHOOK_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`webhook delivery sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 }
