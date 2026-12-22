@@ -3,15 +3,19 @@ import { ApiBody, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
-import { BazaarService } from './bazaar.service';
+import { BazaarService, normalizeListingUrl } from './bazaar.service';
 import { zodBody } from '../common/zod-to-openapi';
 
-const submitListingSchema = z.object({
+export const submitListingSchema = z.object({
   kind: z.enum(['facilitator', 'resource']),
   name: z.string().max(200).optional(),
   // https only: listings are shown to other developers, and a plain-http
   // or non-URL value there is either a mistake or a phishing attempt.
-  url: z.string().url().refine((u) => u.startsWith('https://'), 'listing URL must use https'),
+  url: z
+    .string()
+    .url()
+    .refine((u) => u.startsWith('https://'), 'listing URL must use https')
+    .transform(normalizeListingUrl),
   description: z.string().min(1).max(2000),
   network: z.string().max(100).optional(),
   scheme: z.string().max(50).optional(),

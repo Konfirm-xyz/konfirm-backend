@@ -3,7 +3,7 @@ import { ApiBody, ApiCookieAuth, ApiOperation, ApiParam, ApiQuery, ApiResponse, 
 import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
 import { AuthedRequest, AuthGuard } from '../auth/auth.guard';
-import { nonNegativeDecimalStringSchema } from '../common/numeric-validation';
+import { nonNegativeDecimalStringSchema, parsePaginationInt } from '../common/numeric-validation';
 import { LinksService } from './links.service';
 import { zodBody } from '../common/zod-to-openapi';
 
@@ -95,8 +95,8 @@ export class LinksController {
   ) {
     return this.links.listForMerchant(
       req.merchant.id,
-      limit !== undefined ? parseInt(limit, 10) : undefined,
-      offset !== undefined ? parseInt(offset, 10) : undefined,
+      parsePaginationInt(limit),
+      parsePaginationInt(offset),
     );
   }
 
