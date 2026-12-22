@@ -1,5 +1,6 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
+import { MuxedAccount } from '@stellar/stellar-sdk';
 import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail } from '../mail/mailer';
 import { runCronJob } from '../observability/cron-job';
@@ -47,8 +48,18 @@ interface AttestationDueRow {
   muxed_id: string;
   net_usdc: string;
   tx_hash: string;
-  merchant_address: string;
+  // The destination the payment actually paid (payments.muxed_address), not
+  // the merchant's current payout address, which may have changed since.
+  destination_address: string;
   attestation_failure_count: number;
+}
+
+// payments.muxed_address is the reconciler's real on-chain destination: a
+// G-address, or an M-address when the payer paid a muxed account. The
+// attestation records the account that received the funds, so reduce an
+// M-address to its base G-address.
+export function toBaseAccountAddress(address: string): string {
+  return address.startsWith('M') ? MuxedAccount.fromAddress(address, '0').baseAccount().accountId() : address;
 }
 
 // In-process @Cron(), the fourth instance of this exact architecture in
@@ -140,7 +151,7 @@ export class PaymentAttestationSweeperService {
 
   private async doSweep(): Promise<void> {
     const { rows } = await pool.query<AttestationDueRow>(
-      `SELECT p.id, p.payer_address, p.muxed_id, p.net_usdc, p.tx_hash, m.stellar_base_address AS merchant_address,
+      `SELECT p.id, p.payer_address, p.muxed_id, p.net_usdc, p.tx_hash, p.muxed_address AS destination_address,
               p.attestation_failure_count
        FROM payments p
        JOIN merchants m ON m.id = p.merchant_id
@@ -153,21 +164,23 @@ export class PaymentAttestationSweeperService {
     );
 
     for (const row of rows) {
-      if (!row.merchant_address) {
-        // Shouldn't happen in practice -- payments.service.ts already
-        // requires a merchant to have a stellar_base_address before it'll
-        // build a checkout transaction for them -- but a merchant record
-        // could theoretically change after the fact. Skip rather than
-        // attest with a null address; leaves the row for a human to
-        // investigate via the stuck-attestation admin notification below.
-        // Recorded as a failure too, so a merchant that never gets an
-        // address can't occupy a batch slot on every sweep forever.
-        this.logger.warn(`payment ${row.id} has no merchant address on file, skipping attestation`);
+      if (!row.destination_address) {
+        // Should not happen: muxed_address is set from the reconciler's
+        // observed destination on every payment. Skip rather than attest
+        // with a null address; leaves the row for a human to investigate via
+        // the stuck-attestation admin notification below. Recorded as a
+        // failure too, so it can't occupy a batch slot on every sweep forever.
+        this.logger.warn(`payment ${row.id} has no destination address on file, skipping attestation`);
         await this.recordFailure(row, 'missing_merchant_address');
         continue;
       }
 
       try {
+        // Decoded before the claim and the on-chain call, so a malformed
+        // address fails here (recorded as a failure below) without ever
+        // submitting anything.
+        const destinationAddress = toBaseAccountAddress(row.destination_address);
+
         // Claim the row *before* the on-chain call. If the write-back below
         // fails after a successful attest(), the claim stays set, so the next
         // sweep skips this row instead of submitting a second on-chain
@@ -185,7 +198,7 @@ export class PaymentAttestationSweeperService {
         }
 
         const result = await this.attestation.attest({
-          merchantAddress: row.merchant_address,
+          merchantAddress: destinationAddress,
           payerAddress: row.payer_address,
           muxedId: row.muxed_id,
           netUsdc: row.net_usdc,

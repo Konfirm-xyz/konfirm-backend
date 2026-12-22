@@ -1,5 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
 import { pool } from '../db/pool';
+import type { AuditHook } from './admin-actions.service';
 
 // docs/RUNBOOK.md §4's most important rule, now enforced in code instead of
 // left as tribal knowledge: "never manually set-cursor forward past
@@ -37,21 +38,42 @@ export class AdminReconcilerService {
     }));
   }
 
-  async rewind(merchantId: string, target: string) {
+  // The audit hook runs in the same transaction as the cursor update so the
+  // audit row and the rewind commit or roll back together (#529). Works on the
+  // per-merchant `cursor:<id>` row that watch-all actually reads (#520).
+  async rewind(
+    merchantId: string,
+    target: string,
+    audit?: AuditHook<{ merchant_id: string; key: string; previous: string; value: string; updated_at: Date }>,
+  ) {
     const key = `${MERCHANT_CURSOR_KEY_PREFIX}${merchantId}`;
-    const { rows } = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [key]);
-    const current = rows[0]?.value ?? 'now';
-    assertNotForward(current, target);
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      // FOR UPDATE so two concurrent rewinds can't both pass the backward-only
+      // check against the same stale value.
+      const { rows } = await client.query(`SELECT value FROM reconciler_state WHERE key = $1 FOR UPDATE`, [key]);
+      const current = rows[0]?.value ?? 'now';
+      assertNotForward(current, target);
 
-    // Upsert, not UPDATE: a plain UPDATE on a missing row matches nothing and
-    // would report success while changing nothing — the exact silent failure
-    // this endpoint was meant to prevent.
-    const { rows: updated } = await pool.query(
-      `INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, $2, NOW())
-       ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = NOW()
-       RETURNING value, updated_at`,
-      [key, target],
-    );
-    return { merchant_id: merchantId, key, previous: current, ...updated[0] };
+      // Upsert, not UPDATE: a plain UPDATE on a missing row matches nothing and
+      // would report success while changing nothing — the exact silent failure
+      // this endpoint was meant to prevent.
+      const { rows: updated } = await client.query(
+        `INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, $2, NOW())
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = NOW()
+         RETURNING value, updated_at`,
+        [key, target],
+      );
+      const result = { merchant_id: merchantId, key, previous: current, ...updated[0] };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }

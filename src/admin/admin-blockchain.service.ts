@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Horizon, rpc } from '@stellar/stellar-sdk';
 import { withRetry } from '../common/retry';
-import { HORIZON_URL, NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
+import { HORIZON_URL, NETWORK_PASSPHRASE, RPC_URL, STELLAR_NETWORK } from '../common/stellar-network';
 import { FACILITATOR_ADDRESS, COMPLIANCE_CONTRACT_ID, PAYMENT_CONTRACT_ID, TREASURY_CONTRACT_ID, CHANNEL_CONTRACT_ID } from '../common/stellar-network';
 import { checkComplianceCanary } from '../common/onchain-compliance';
 import { resolveAsset } from '../common/asset';
@@ -75,7 +75,7 @@ export class AdminBlockchainService {
     }
 
     return {
-      network: 'testnet',
+      network: STELLAR_NETWORK,
       facilitator: {
         address: FACILITATOR_ADDRESS,
         reachable: facilitatorResult.status === 'fulfilled',

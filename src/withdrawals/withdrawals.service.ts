@@ -1,5 +1,5 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
-import { BASE_FEE, Memo, Operation, TransactionBuilder, Horizon } from '@stellar/stellar-sdk';
+import { BASE_FEE, Memo, Operation, StrKey, TransactionBuilder, Horizon } from '@stellar/stellar-sdk';
 import { resolveAsset } from '../common/asset';
 import { withRetry } from '../common/retry';
 import { AnchorClient } from '../common/anchor-client';
@@ -50,6 +50,13 @@ function buildWithdrawMemo(type: string, value: string): Memo {
     default:
       throw new BadRequestException('the cash-out partner returned an unsupported memo type');
   }
+}
+
+function validateAnchorDestination(value: string): string {
+  if (!StrKey.isValidEd25519PublicKey(value) && !StrKey.isValidMed25519PublicKey(value)) {
+    throw new BadRequestException('the cash-out partner returned an invalid destination');
+  }
+  return value;
 }
 
 function validateWithdrawAmount(value: string): string {
@@ -112,8 +119,9 @@ export class WithdrawalsService {
   // hands back exactly where to send funds (account + memo) and how much.
   // Konfirm builds that payment the same way checkout builds one — for the
   // merchant's own wallet to sign. No new custody model here either.
-  async prepareWithdrawalTx(account: string, currency: string, txn: WithdrawTransaction) {
-    if (!txn.withdraw_anchor_account || !txn.withdraw_memo || !txn.withdraw_memo_type || !txn.amount_in) {
+  async prepareWithdrawalTx(account: string, currency: string, txn: WithdrawTransaction | undefined) {
+    // `txn` is undefined when the anchor's 200 response has no `transaction` field.
+    if (!txn?.withdraw_anchor_account || !txn.withdraw_memo || !txn.withdraw_memo_type || !txn.amount_in) {
       throw new BadRequestException('the cash-out partner has not confirmed transfer details yet');
     }
     const asset = resolveAsset(currency);
@@ -123,6 +131,7 @@ export class WithdrawalsService {
     // The anchor's response is untrusted input: a malformed memo or amount
     // must fail here with a clear error rather than silently producing a
     // payment that sends funds to the wrong place or with the wrong memo.
+    const destination = validateAnchorDestination(txn.withdraw_anchor_account);
     const memo = buildWithdrawMemo(txn.withdraw_memo_type, txn.withdraw_memo);
     const amount = validateWithdrawAmount(txn.amount_in);
 
@@ -132,7 +141,7 @@ export class WithdrawalsService {
     })
       .addOperation(
         Operation.payment({
-          destination: txn.withdraw_anchor_account,
+          destination,
           asset,
           amount,
         }),

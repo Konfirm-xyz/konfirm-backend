@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
+import type { AuditHook } from './admin-actions.service';
 
 @Injectable()
 export class AdminMerchantsService {
@@ -134,16 +135,30 @@ export class AdminMerchantsService {
   // admin set a negotiated/comped rate manually, mirroring setTier: the FROM
   // subquery reads the pre-update row (locked FOR UPDATE) so the previous
   // rate comes back from the same statement for the audit log.
-  async setFeeBps(id: string, feeBps: number) {
-    const { rows } = await pool.query(
-      `UPDATE merchants m SET fee_bps = $2, updated_at = NOW()
-       FROM (SELECT id, fee_bps FROM merchants WHERE id = $1 FOR UPDATE) old
-       WHERE m.id = old.id
-       RETURNING m.id, m.email, m.name, m.fee_bps, old.fee_bps AS previous_fee_bps`,
-      [id, feeBps],
-    );
-    if (rows.length === 0) throw new NotFoundException('merchant not found');
-    const { previous_fee_bps: previous, ...merchant } = rows[0];
-    return { merchant, previous: previous as number };
+  // The audit hook runs in the same transaction as the update so the audit
+  // row and the fee change commit or roll back together (#529).
+  async setFeeBps(id: string, feeBps: number, audit?: AuditHook<{ merchant: Record<string, unknown>; previous: number }>) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE merchants m SET fee_bps = $2, updated_at = NOW()
+         FROM (SELECT id, fee_bps FROM merchants WHERE id = $1 FOR UPDATE) old
+         WHERE m.id = old.id
+         RETURNING m.id, m.email, m.name, m.fee_bps, old.fee_bps AS previous_fee_bps`,
+        [id, feeBps],
+      );
+      if (rows.length === 0) throw new NotFoundException('merchant not found');
+      const { previous_fee_bps: previous, ...merchant } = rows[0];
+      const result = { merchant, previous: previous as number };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
