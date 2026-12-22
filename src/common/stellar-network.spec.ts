@@ -14,6 +14,7 @@ const VALID: Record<string, string> = {
   DEPLOYER_ADDRESS: ACCOUNT,
   FACILITATOR_ADDRESS: ACCOUNT,
   TREASURY_SIGNERS: ACCOUNT,
+  PLATFORM_FEE_ADDRESS: ACCOUNT,
 };
 
 describe('stellar network config', () => {
@@ -65,5 +66,28 @@ describe('stellar network config', () => {
 
   it('allows testnet with no extra configuration', () => {
     expect(() => assertNetworkReady('testnet', {})).not.toThrow();
+  });
+
+  it('rejects a malformed PLATFORM_FEE_ADDRESS, naming the variable', () => {
+    expect(() => assertNetworkReady('testnet', { PLATFORM_FEE_ADDRESS: 'GABC' })).toThrow(/PLATFORM_FEE_ADDRESS/);
+  });
+
+  it('rejects a PLATFORM_FEE_ADDRESS that is a C... contract strkey', () => {
+    expect(() => assertNetworkReady('testnet', { PLATFORM_FEE_ADDRESS: CONTRACT })).toThrow(/PLATFORM_FEE_ADDRESS/);
+  });
+
+  it('requires PLATFORM_FEE_ADDRESS on mainnet', () => {
+    const env = Object.fromEntries(missingForNetwork('mainnet', {}).filter((n) => n !== 'PLATFORM_FEE_ADDRESS').map((name) => [name, VALID[name] ?? 'X']));
+    expect(missingForNetwork('mainnet', env)).toEqual(['PLATFORM_FEE_ADDRESS']);
+    expect(() => assertNetworkReady('mainnet', env)).toThrow(/PLATFORM_FEE_ADDRESS/);
+  });
+
+  it('rejects a malformed TREASURY_SIGNERS entry, naming the variable and value', () => {
+    const bad = 'GBAD123';
+    expect(() => assertNetworkReady('testnet', { TREASURY_SIGNERS: `${ACCOUNT},${bad}` })).toThrow(new RegExp(`TREASURY_SIGNERS="${bad}"`));
+  });
+
+  it('accepts a valid multi-entry TREASURY_SIGNERS list', () => {
+    expect(() => assertNetworkReady('testnet', { TREASURY_SIGNERS: `${ACCOUNT}, ${ACCOUNT}` })).not.toThrow();
   });
 });

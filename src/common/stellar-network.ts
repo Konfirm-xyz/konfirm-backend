@@ -99,6 +99,7 @@ export const ENV_NAMES = {
   deployer: 'DEPLOYER_ADDRESS',
   facilitator: 'FACILITATOR_ADDRESS',
   treasurySigners: 'TREASURY_SIGNERS',
+  platformFee: 'PLATFORM_FEE_ADDRESS',
   complianceCanary: 'COMPLIANCE_CANARY_ADDRESS',
 } as const;
 
@@ -150,6 +151,7 @@ export function missingForNetwork(network: StellarNetworkName = STELLAR_NETWORK,
     [ENV_NAMES.deployer, env[ENV_NAMES.deployer]],
     [ENV_NAMES.facilitator, env[ENV_NAMES.facilitator]],
     [ENV_NAMES.treasurySigners, env[ENV_NAMES.treasurySigners]],
+    [ENV_NAMES.platformFee, env[ENV_NAMES.platformFee]],
   ];
   return required.filter(([, v]) => !v).map(([name]) => name);
 }
@@ -167,6 +169,7 @@ const STRKEY_KINDS = {
   channel: 'contract',
   deployer: 'account',
   facilitator: 'account',
+  platformFee: 'account',
   complianceCanary: 'account',
 } as const satisfies Record<string, 'account' | 'contract'>;
 
@@ -198,6 +201,7 @@ export function invalidStrkeysForNetwork(
     channel: env[ENV_NAMES.channel] || preset.contracts.channel,
     deployer: env[ENV_NAMES.deployer] || preset.deployer,
     facilitator: env[ENV_NAMES.facilitator] || preset.facilitator,
+    platformFee: env[ENV_NAMES.platformFee],
     complianceCanary: env[ENV_NAMES.complianceCanary],
   };
   const invalid: Array<{ name: string; value: string; expected: 'account' | 'contract' }> = [];
@@ -205,6 +209,15 @@ export function invalidStrkeysForNetwork(
     const value = values[key];
     if (value && !isStrkeyOfKind(value, expected)) {
       invalid.push({ name: ENV_NAMES[key], value, expected });
+    }
+  }
+  // TREASURY_SIGNERS is a comma-separated list; check each entry the same way
+  // the module-level TREASURY_SIGNERS parsing reads it.
+  const rawSigners = env[ENV_NAMES.treasurySigners];
+  const signers = rawSigners ? rawSigners.split(',').map((s) => s.trim()).filter(Boolean) : preset.treasurySigners;
+  for (const signer of signers) {
+    if (!isStrkeyOfKind(signer, 'account')) {
+      invalid.push({ name: ENV_NAMES.treasurySigners, value: signer, expected: 'account' });
     }
   }
   return invalid;

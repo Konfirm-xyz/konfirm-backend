@@ -15,4 +15,7 @@ USER node
 
 # PORT is injected by the hosting platform at runtime — src/main.ts already
 # reads process.env.PORT with a local-dev fallback.
-CMD ["npm", "start"]
+# Runs node directly (same command as the `start` script) so node is PID 1 and
+# receives SIGTERM; npm does not reliably forward signals to its child.
+# Keep in sync with the `start` script and railway.json's startCommand.
+CMD ["node", "-r", "ts-node/register", "-r", "tsconfig-paths/register", "src/main.ts"]

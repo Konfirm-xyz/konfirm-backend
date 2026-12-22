@@ -587,17 +587,18 @@ impl Store {
         Ok(())
     }
 
-    /// Drives `watch-all`'s merchant-registry refresh loop. Mirrors
-    /// `payments.service.ts`'s own `status = 'active'` gate: a merchant
-    /// that isn't active can't receive a new payment through the normal
-    /// checkout flow anyway, so there's nothing useful to watch for it.
+    /// Drives `watch-all`'s merchant-registry refresh loop. Must accept the
+    /// same merchant statuses as `assertLinkPayable` (src/common/payable-link.ts):
+    /// a 'pending' (not yet email-verified) merchant can take checkout
+    /// payments, so it has to be watched too — only 'suspended' is excluded.
+    /// Also mirrored by reconciler-watchdog.service.ts's active-merchant count.
     /// Filters out a NULL `stellar_base_address` (a merchant who hasn't
     /// finished onboarding yet) rather than letting it reach Horizon as an
     /// empty-string account id.
     pub async fn find_active_merchants(&self) -> Result<Vec<(Uuid, String)>> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT id, stellar_base_address FROM merchants
-             WHERE status = 'active' AND stellar_base_address IS NOT NULL",
+             WHERE status IN ('pending', 'active') AND stellar_base_address IS NOT NULL",
         )
         .fetch_all(&self.pool)
         .await?;

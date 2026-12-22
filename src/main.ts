@@ -31,6 +31,9 @@ async function bootstrap() {
   // back to Nest's plain console logger for just those first few lines.
   const app = await NestFactory.create(AppModule, { bufferLogs: true });
   app.useLogger(app.get(Logger));
+  // Turns SIGTERM/SIGINT into app.close(), which runs the OnApplicationShutdown
+  // hooks (cron stop, drain, pool.end) instead of killing in-flight work.
+  app.enableShutdownHooks();
   app.use(cookieParser());
   app.use(helmet());
   app.use(compression());

@@ -21,7 +21,10 @@ export function assertLinkPayable(link: PayableLinkRow): void {
   // real teeth of a suspension, not just locking them out of their own
   // dashboard (see auth.guard.ts). Not restricted to merchant_status =
   // 'active': a 'pending' (not yet email-verified) merchant can still log
-  // in and accept payments — only 'suspended' blocks checkout.
+  // in and accept payments — only 'suspended' blocks checkout. The reconciler
+  // must watch the same set: find_active_merchants (reconciler/src/store.rs)
+  // and the watchdog's active_merchants count (reconciler-watchdog.service.ts)
+  // use status IN ('pending', 'active'). Change them together.
   if (link.merchant_status === 'suspended') {
     throw new BadRequestException('this merchant is not currently accepting payments');
   }
