@@ -25,6 +25,8 @@ import { AdminExchangeRateService } from './admin-exchange-rate.service';
 import { AdminReferralsService } from './admin-referrals.service';
 import { AdminBazaarService } from './admin-bazaar.service';
 import { AdminTeamService } from './admin-team.service';
+import { uuidParamPipe } from './admin-uuid-param.pipe';
+import { activityQuerySchema, ActivityQuery } from './admin.schemas';
 import { AdminAdminsService } from './admin-admins.service';
 import { daysQuerySchema, DaysQuery } from './admin.schemas';
 import { FacilitatorSpendGuardService } from '../facilitator/facilitator-spend-guard.service';
@@ -195,7 +197,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
   async sendMerchantPasswordReset(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(passwordResetSchema)) body: z.infer<typeof passwordResetSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -218,7 +220,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
   async setMerchantStatus(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(setMerchantStatusSchema)) body: z.infer<typeof setMerchantStatusSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -247,7 +249,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
   async setMerchantTier(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(setMerchantTierSchema)) body: z.infer<typeof setMerchantTierSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -275,7 +277,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
   async setMerchantFeeBps(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(setMerchantFeeBpsSchema)) body: z.infer<typeof setMerchantFeeBpsSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -314,7 +316,7 @@ export class AdminController {
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
   @ApiResponse({ status: 409, description: 'New email already taken by another merchant.' })
   async updateMerchantProfile(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(updateMerchantProfileSchema)) body: z.infer<typeof updateMerchantProfileSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -338,7 +340,7 @@ export class AdminController {
   @ApiResponse({ status: 200, description: '{ members, pendingInvites }' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant not found.' })
-  getMerchantTeam(@Param('id') id: string) {
+  getMerchantTeam(@Param('id', uuidParamPipe) id: string) {
     return this.adminTeam.getMerchantTeam(id);
   }
 
@@ -359,8 +361,8 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Merchant or member not found.' })
   async adminRemoveTeamMember(
-    @Param('id') merchantId: string,
-    @Param('memberId') memberId: string,
+    @Param('id', uuidParamPipe) merchantId: string,
+    @Param('memberId', uuidParamPipe) memberId: string,
     @Req() req: AuthedAdminRequest,
     @Body(new ZodValidationPipe(removeTeamMemberSchema)) body: z.infer<typeof removeTeamMemberSchema> = {},
   ) {
@@ -489,7 +491,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Payment not found.' })
   async setPaymentStatus(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(setPaymentStatusSchema)) body: z.infer<typeof setPaymentStatusSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -525,7 +527,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Payment not found.' })
   async addPaymentNote(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(addPaymentNoteSchema)) body: z.infer<typeof addPaymentNoteSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -548,7 +550,7 @@ export class AdminController {
   @ApiResponse({ status: 200, description: 'Array of note records, oldest first.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Payment not found.' })
-  listPaymentNotes(@Param('id') id: string) {
+  listPaymentNotes(@Param('id', uuidParamPipe) id: string) {
     return this.paymentNotes.list(id);
   }
 
@@ -597,6 +599,12 @@ export class AdminController {
   @ApiParam({ name: 'id', description: 'blocked_addresses row UUID', type: 'string' })
   @ApiResponse({ status: 200, description: 'Returns { ok: true }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
+  async unblockAddress(@Param('id', uuidParamPipe) id: string, @Req() req: AuthedAdminRequest) {
+    const removed = await this.compliance.unblock(id);
+    await this.actions.log(req.admin.id, 'compliance.unblock-address', 'blocked_address', id, {
+      stellar_address: removed.stellar_address,
+      originalReason: removed.reason,
+    });
   async unblockAddress(@Param('id') id: string, @Req() req: AuthedAdminRequest) {
     await this.compliance.unblock(id, (client, removed) =>
       this.actions.log(
@@ -883,7 +891,7 @@ export class AdminController {
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'Listing not found.' })
   async setBazaarListingStatus(
-    @Param('id') id: string,
+    @Param('id', uuidParamPipe) id: string,
     @Body(new ZodValidationPipe(setBazaarListingStatusSchema)) body: z.infer<typeof setBazaarListingStatusSchema>,
     @Req() req: AuthedAdminRequest,
   ) {
@@ -966,24 +974,16 @@ export class AdminController {
   @ApiQuery({ name: 'to', required: false, type: 'string', description: 'Only actions at or before this ISO 8601 timestamp' })
   @ApiResponse({ status: 200, description: 'Array of admin action records.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
-  recentActivity(
-    @Query('admin_id') adminId?: string,
-    @Query('action') action?: string,
-    @Query('target_type') targetType?: string,
-    @Query('target_id') targetId?: string,
-    @Query('from') from?: string,
-    @Query('to') to?: string,
-    @Query(new ZodValidationPipe(listQuerySchema)) query: ListQuery = { limit: undefined, offset: undefined },
-  ) {
+  recentActivity(@Query(new ZodValidationPipe(activityQuerySchema)) q: ActivityQuery) {
     return this.actions.recent({
-      adminId,
-      action,
-      targetType,
-      targetId,
-      from,
-      to,
-      limit: query.limit,
-      offset: query.offset,
+      adminId: q.admin_id,
+      action: q.action,
+      targetType: q.target_type,
+      targetId: q.target_id,
+      from: q.from,
+      to: q.to,
+      limit: q.limit,
+      offset: q.offset,
     });
   }
 }
