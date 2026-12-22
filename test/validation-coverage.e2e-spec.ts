@@ -310,6 +310,52 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
     });
   });
 
+  describe('links: create schema validation', () => {
+    let merchantCookie: string;
+    const linkMerchantEmail = `merchant-link-val-${Date.now()}@example.com`;
+
+    beforeAll(async () => {
+      const http = app.getHttpServer();
+      const res = await request(http)
+        .post('/auth/signup')
+        .send({
+          email: linkMerchantEmail,
+          password: 'correct horse battery',
+          name: 'Link Validation Merchant',
+          stellar_base_address: 'GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL',
+        })
+        .expect(201);
+      merchantCookie = res.headers['set-cookie'][0].split(';')[0];
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM link_sessions WHERE merchant_id IN (SELECT id FROM merchants WHERE email = $1)', [linkMerchantEmail]);
+      await pool.query('DELETE FROM payments WHERE merchant_id IN (SELECT id FROM merchants WHERE email = $1)', [linkMerchantEmail]);
+      await pool.query('DELETE FROM links WHERE merchant_id IN (SELECT id FROM merchants WHERE email = $1)', [linkMerchantEmail]);
+      await pool.query('DELETE FROM merchants WHERE email = $1', [linkMerchantEmail]);
+    });
+
+    it('rejects max_uses above INT range', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', max_uses: 3000000000 })
+        .expect(400);
+
+      expect(res.body.message).toBeDefined();
+    });
+
+    it('rejects a past expires_at', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', expires_at: '2000-01-01T00:00:00Z' })
+        .expect(400);
+
+      expect(res.body.message).toBeDefined();
+    });
+  });
+
   describe('rate limits: all documented tiers', () => {
     // The 10/min tier for /auth/signup and /auth/login
     it('enforces 10/min rate limit on /auth/signup', async () => {
