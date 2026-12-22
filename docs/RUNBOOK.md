@@ -1,7 +1,29 @@
-# Runbook
+# Konfirm Runbook
 
-Operational notes for on-call and maintainers.
+## 1. Service overview
 
+- **API**: NestJS service (`src/`).
+- **Reconciler**: Rust service (`reconciler/`) that records on-chain payments.
+- **Web**: Next.js frontend (`web/`).
+
+## 2. Health checks
+
+- API: `GET /health`.
+- Reconciler: logs `starting to watch merchant` for each active merchant on startup.
+
+## 3. Common incidents
+
+### Payments not appearing
+
+1. Check reconciler logs for `starting to watch merchant` entries.
+2. Confirm the merchant is `active`.
+3. Confirm Horizon is reachable from the reconciler.
+
+## 4. Reconciler
+
+The reconciler runs `konfirm-reconciler watch-all "${RECONCILER_INTERVAL_SECS:-3}"`,
+which watches every `active` merchant concurrently. It also runs a liveness
+watchdog (600s) that restarts the process if a Horizon or DB call hangs.
 ## 1. Horizon / Soroban RPC outage
 
 **What it looks like:** the reconciler's stdout repeats `Horizon request failed, retrying after backoff`
@@ -22,11 +44,14 @@ route around it. While the RPC is down, the compliance check fails open (see §3
 
 ## 2. Postgres unreachable or connections exhausted
 
-**Current real settings, not assumed:** `pool.ts` sets no explicit size, so `pg`'s `Pool` defaults to
-**max 10 connections** per process. With Postgres's own default `max_connections = 100`, this app
-alone can't exhaust the server — but the reconciler (a separate process, its own `sqlx` pool) and any
-other process sharing this database count against the same ceiling.
+`MERCHANT_STELLAR_ADDRESS` is optional and only used for the one-time legacy
+cursor bootstrap; it is not required for normal operation.
 
+## 5. Escalation
+
+- Page on-call if the reconciler has not logged `starting to watch merchant`
+  for an active merchant after a deploy.
+- Escalate to the platform team if the liveness watchdog restarts repeatedly.
 The reconciler's `sqlx` pool is sized by `RECONCILER_DB_MAX_CONNECTIONS` (default **5**, must be a
 positive integer; invalid values fail at startup). Under `watch-all` every active merchant's poll loop
 shares that one pool, so raise it as merchant count grows. The chosen size is logged once at startup
