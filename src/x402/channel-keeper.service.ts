@@ -4,6 +4,7 @@ import { pool } from '../db/pool';
 import { getFacilitatorSigner } from '../common/facilitator-signer';
 import { ChannelService, FacilitatorCallResult } from './channel.service';
 import { captureException } from '../observability/sentry';
+import { KEEPER_LOCK_KEY } from '../common/advisory-lock-keys';
 import { runCronJob } from '../observability/cron-job';
 
 // The on-chain channel contract was deployed with challenge_period_secs =
@@ -14,7 +15,6 @@ const CHALLENGE_PERIOD_SECS = 86_400;
 
 // Arbitrary but stable pg_advisory_lock key, namespaced away from any other
 // advisory lock this codebase might use in the future.
-const KEEPER_LOCK_KEY = 402_001;
 
 // Retry pacing for a channel whose checkpoint/finalize keeps failing. A
 // transient failure backs off exponentially from one sweep interval up to

@@ -2,13 +2,13 @@ import { Injectable, Logger } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { pool } from '../db/pool';
 import { WebhooksService } from './webhooks.service';
+import { WEBHOOK_LOCK_KEY } from '../common/advisory-lock-keys';
 import { runCronJob } from '../observability/cron-job';
 
 // Arbitrary but stable pg_advisory_lock key, namespaced away from the other
-// sweepers (402_001..402_004). Same double-sweep-across-replicas guard as
+// sweepers (see src/common/advisory-lock-keys.ts). Same double-sweep-across-replicas guard as
 // PaymentAttestationSweeperService; the per-row claim in
 // WebhooksService.deliverDue is the second line of defence.
-const WEBHOOK_LOCK_KEY = 402_005;
 
 @Injectable()
 export class WebhookDeliverySweeperService {

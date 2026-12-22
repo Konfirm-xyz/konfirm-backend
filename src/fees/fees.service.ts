@@ -4,6 +4,7 @@ import { pool } from '../db/pool';
 import { platformFeeAddress } from '../common/platform-fee';
 import { HORIZON_URL, NETWORK_PASSPHRASE } from '../common/stellar-network';
 import { fromStroops, toStroops } from '../common/money-rules';
+import { FEES_SWEEP_LOCK_KEY as SWEEP_LOCK_KEY } from '../common/advisory-lock-keys';
 
 // Owed platform fees (docs/design/qr-fee-collection.md, Option B). A payer who
 // pays a link by QR pays the link amount only, so the fee is recorded as owed.
@@ -18,8 +19,7 @@ import { fromStroops, toStroops } from '../common/money-rules';
 const SETTLEMENT_TTL_SECONDS = 15 * 60;
 const SETTLEMENT_MEMO = 'Konfirm fees';
 // Arbitrary but stable pg_advisory_lock key, namespaced away from the other
-// sweepers' keys (402_001 to 402_005).
-const SWEEP_LOCK_KEY = 402_006;
+// sweepers' keys (see src/common/advisory-lock-keys.ts).
 
 export interface OwedTotal {
   asset_code: string;

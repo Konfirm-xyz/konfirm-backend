@@ -5,6 +5,7 @@ import { pool } from '../db/pool';
 import { MAILER, Mailer, paymentConfirmedMail } from '../mail/mailer';
 import { runCronJob } from '../observability/cron-job';
 import { PaymentAttestationService } from './payment-attestation.service';
+import { ATTESTATION_LOCK_KEY, VOID_LOCK_KEY } from '../common/advisory-lock-keys';
 
 // Arbitrary but stable pg_advisory_lock key -- namespaced away from
 // ChannelKeeperService's KEEPER_LOCK_KEY (402_001),
@@ -13,10 +14,8 @@ import { PaymentAttestationService } from './payment-attestation.service';
 // double-sweep-across-replicas guard already proven safe for the channel
 // keeper (two independent pg.Pool instances, two concurrent sweep() calls,
 // exactly one real on-chain checkpoint landed).
-const ATTESTATION_LOCK_KEY = 402_004;
 // Void reconciliation (issue #189) is a separate sweep with its own key so a
 // slow attestation batch can never starve it.
-const VOID_LOCK_KEY = 402_005;
 const BATCH_SIZE = 20;
 // A claim older than this is treated as abandoned (process died mid-attest)
 // and retried. Long enough to cover a slow Soroban submission, short enough
@@ -129,14 +128,18 @@ export class PaymentAttestationSweeperService {
       `SELECT id, onchain_payment_id
        FROM payments
        WHERE status = 'paid' AND onchain_payment_id IS NOT NULL
-       ORDER BY created_at ASC
+       ORDER BY void_checked_at ASC NULLS FIRST, created_at ASC
        LIMIT $1`,
       [BATCH_SIZE],
     );
 
     for (const row of rows) {
       try {
-        if (!(await this.attestation.isVoided(row.onchain_payment_id))) continue;
+        const voided = await this.attestation.isVoided(row.onchain_payment_id);
+        // Stamp every successful check so the next sweep moves on to rows that
+        // have not been checked yet (or were checked longest ago).
+        await pool.query(`UPDATE payments SET void_checked_at = NOW() WHERE id = $1`, [row.id]);
+        if (!voided) continue;
         await pool.query(
           `UPDATE payments SET status = 'voided', voided_at = NOW() WHERE id = $1 AND status = 'paid'`,
           [row.id],
