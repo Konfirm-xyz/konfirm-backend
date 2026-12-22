@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import type { AuditHook } from './admin-actions.service';
 
@@ -53,6 +53,12 @@ export class AdminReconcilerService {
       // FOR UPDATE so two concurrent rewinds can't both pass the backward-only
       // check against the same stale value.
       const { rows } = await client.query(`SELECT value FROM reconciler_state WHERE key = $1 FOR UPDATE`, [key]);
+      if (rows.length === 0) {
+        // No cursor yet is fine for a real merchant (watch-all starts at 'now'),
+        // but never create one for an id that isn't a merchant (#451).
+        const merchant = await client.query(`SELECT 1 FROM merchants WHERE id = $1`, [merchantId]);
+        if (merchant.rows.length === 0) throw new NotFoundException('merchant not found');
+      }
       const current = rows[0]?.value ?? 'now';
       assertNotForward(current, target);
 
@@ -70,7 +76,7 @@ export class AdminReconcilerService {
       await client.query('COMMIT');
       return result;
     } catch (err) {
-      await client.query('ROLLBACK');
+      await client.query('ROLLBACK').catch(() => undefined);
       throw err;
     } finally {
       client.release();

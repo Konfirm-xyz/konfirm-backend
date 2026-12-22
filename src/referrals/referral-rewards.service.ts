@@ -92,6 +92,9 @@ const MAX_REFERRAL_REWARDS_PER_REFERRER = 5;
 // tightly coupled to the same Postgres pool the api service already owns,
 // and a separate service would just reproduce the backup-cron
 // shared-railway.json class of bug for no real benefit.
+type Queryable = Pick<typeof pool, 'query'>;
+type RewardOutcome = { newCount: number; newPromoFeeBps: number; newExpiresAt: Date | null };
+
 @Injectable()
 export class ReferralRewardsService {
   private readonly logger = new Logger(ReferralRewardsService.name);
@@ -115,32 +118,65 @@ export class ReferralRewardsService {
       // never re-evaluated, so a later disputed/refunded status on the
       // qualifying payment does not revoke the reward — see the claw-back
       // decision comment above.
-      const { rows: claimed } = await pool.query<{ id: string; referrer_id: string }>(
-        `WITH activated AS (
-           SELECT r.id, r.referrer_id
-           FROM referrals r
-           WHERE r.reward_granted_at IS NULL
-             AND EXISTS (
-               SELECT 1 FROM payments p
-               WHERE p.merchant_id = r.referred_id
-                 AND p.status = 'paid'
-                 AND p.amount_usdc >= $1
+      // One referral per transaction (#454): the claim, the count increment
+      // and the promo update commit or roll back together, so a failure on
+      // one referral can never leave the others marked granted.  A referral
+      // that failed this run is excluded from re-claiming (it stays
+      // reward_granted_at IS NULL and is retried on the next sweep).
+      const failedIds: string[] = [];
+      for (;;) {
+        const client = await pool.connect();
+        let granted: { referrerId: string; reward: RewardOutcome } | null = null;
+        let claimedId: string | null = null;
+        try {
+          await client.query('BEGIN');
+          const { rows: claimed } = await client.query<{ id: string; referrer_id: string }>(
+            `UPDATE referrals
+             SET reward_granted_at = NOW()
+             WHERE id = (
+               SELECT r.id
+               FROM referrals r
+               WHERE r.reward_granted_at IS NULL
+                 AND r.id::text <> ALL($2::text[])
+                 AND EXISTS (
+                   SELECT 1 FROM payments p
+                   WHERE p.merchant_id = r.referred_id
+                     AND p.status = 'paid'
+                     AND p.amount_usdc >= $1
+                 )
+               ORDER BY r.id
+               LIMIT 1
+               FOR UPDATE SKIP LOCKED
              )
-         )
-         UPDATE referrals
-         SET reward_granted_at = NOW()
-         WHERE id IN (SELECT id FROM activated)
-         RETURNING id, referrer_id`,
-        [MIN_REFERRAL_QUALIFYING_AMOUNT_USDC],
-      );
-
-      for (const { id, referrer_id: referrerId } of claimed) {
-        await this.grantReward(referrerId, id);
+             RETURNING id, referrer_id`,
+            [MIN_REFERRAL_QUALIFYING_AMOUNT_USDC, failedIds],
+          );
+          if (claimed.length === 0) {
+            await client.query('COMMIT');
+            return;
+          }
+          claimedId = claimed[0].id;
+          const reward = await this.grantReward(claimed[0].referrer_id, claimed[0].id, client);
+          await client.query('COMMIT');
+          if (reward) granted = { referrerId: claimed[0].referrer_id, reward };
+        } catch (err) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {
+            // connection already broken; release below discards it
+          }
+          this.logger.error(`referral reward for referral ${claimedId ?? '(claim)'} failed, will retry next sweep: ${err}`);
+          if (claimedId === null) return; // the claim itself failed: stop this sweep
+          failedIds.push(claimedId);
+        } finally {
+          client.release();
+        }
+        if (granted) await this.notifyReferrer(granted.referrerId, granted.reward);
       }
     });
   }
 
-  private async grantReward(referrerId: string, referralId: string): Promise<void> {
+  private async grantReward(referrerId: string, referralId: string, db: Queryable = pool): Promise<RewardOutcome | null> {
     // Step 2 — Atomic cap + increment.
     //
     // The UPDATE only fires when referrer_reward_count < MAX, so the cap
@@ -152,7 +188,7 @@ export class ReferralRewardsService {
     // We also read fee_bps and the current promo_expires_at here so we can
     // compute the new discount and extend (not reset) the expiry in a single
     // subsequent write.
-    const { rows: capRows } = await pool.query<{
+    const { rows: capRows } = await db.query<{
       fee_bps: number;
       new_count: number;
       current_expires_at: Date | null;
@@ -176,7 +212,7 @@ export class ReferralRewardsService {
         `referrer ${referrerId} has reached the cap of ${MAX_REFERRAL_REWARDS_PER_REFERRER} rewards; ` +
           `referral ${referralId} not rewarded`,
       );
-      return;
+      return null;
     }
 
     const { fee_bps: feeBps, new_count: newCount, current_expires_at: currentExpiresAt } = capRows[0];
@@ -199,7 +235,7 @@ export class ReferralRewardsService {
     //     its current expiry (stacking), not from NOW() (which would shorten
     //     the total window).
     //   - If the promo has already lapsed, the new reward starts from NOW().
-    const { rows: promoRows } = await pool.query<{ promo_fee_bps: number; promo_expires_at: Date }>(
+    const { rows: promoRows } = await db.query<{ promo_fee_bps: number; promo_expires_at: Date }>(
       `UPDATE merchants
        SET promo_fee_bps         = $2,
            promo_expires_at      = GREATEST(NOW(), COALESCE(promo_expires_at, NOW()))
@@ -222,7 +258,7 @@ export class ReferralRewardsService {
 
     if (promoRows.length === 0) {
       this.logger.log(`kept the more favorable active promo for merchant ${referrerId}`);
-      return;
+      return null;
     }
 
     this.logger.log(
@@ -230,9 +266,14 @@ export class ReferralRewardsService {
         `(referral ${referralId}): promo_fee_bps=${newPromoFeeBps}, +${REWARD_DAYS}d`,
     );
 
-    // Step 5 — Notify the referrer that they earned a reward.  Best-effort:
-    // a mail failure must never roll back or retry the already-committed
-    // reward, so we swallow and log rather than throw.
+    return { newCount, newPromoFeeBps, newExpiresAt };
+  }
+
+  // Step 5 — Notify the referrer that they earned a reward.  Runs after the
+  // per-referral transaction commits.  Best-effort: a mail failure must never
+  // roll back or retry the already-committed reward, so we swallow and log.
+  private async notifyReferrer(referrerId: string, reward: RewardOutcome): Promise<void> {
+    const { newPromoFeeBps, newExpiresAt } = reward;
     try {
       const { rows: merchantRows } = await pool.query<{ email: string | null; business_name: string | null }>(
         `SELECT email, business_name FROM merchants WHERE id = $1`,

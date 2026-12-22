@@ -97,6 +97,7 @@ export class AdminTreasurySettlementsController {
       'Never trusts a claimed amount/merchant/status, only what get_settlement actually returns.',
   })
   @ApiParam({ name: 'id', description: 'on-chain settlement id', type: 'string' })
+  @ApiResponse({ status: 404, description: 'No such settlement on-chain.' })
   @ApiResponse({ status: 200, description: 'The freshly-synced settlement record.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async sync(@Param('id') id: string, @Req() req: AuthedAdminRequest) {
