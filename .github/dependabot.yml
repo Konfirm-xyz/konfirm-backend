@@ -31,3 +31,28 @@ updates:
       day: monday
       time: "04:00"
     open-pull-requests-limit: 10
+
+  # Docker base images (API, reconciler, DB backup/scripts)
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: docker
+    directory: /reconciler
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+    open-pull-requests-limit: 10
+
+  - package-ecosystem: docker
+    directory: /db/scripts
+    schedule:
+      interval: weekly
+      day: monday
+      time: "04:00"
+    open-pull-requests-limit: 10

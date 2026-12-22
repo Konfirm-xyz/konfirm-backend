@@ -561,6 +561,15 @@ async fn poll_once(
             continue;
         }
 
+        // /accounts/{merchant}/payments also returns payments the merchant
+        // *sends* (e.g. a cash-out with an anchor-supplied id memo). Those
+        // must never be recorded as incoming payments.
+        if !is_incoming(op, merchant_address) {
+            tracing::debug!(paging_token = %op.paging_token, "skipping outgoing payment");
+            *cursor = op.paging_token.clone();
+            continue;
+        }
+
         // Primary path: the session id travels as a MEMO_ID now (see
         // horizon.rs) — this is what Freighter-signed checkout payments
         // carry. Fallback: decode a muxed destination address, which is
@@ -853,6 +862,45 @@ async fn await_pending_checks(pending_checks: Vec<tokio::task::JoinHandle<()>>) 
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "a background compliance check task panicked");
         }
+    }
+}
+
+// A payment op is incoming only if its destination is the watched merchant.
+// Horizon's `to` is always the base account (muxed form is in `to_muxed`),
+// so comparing it to the merchant's G-address is sufficient.
+fn is_incoming(op: &horizon::PaymentOp, merchant_address: &str) -> bool {
+    op.to.as_deref() == Some(merchant_address)
+}
+
+#[cfg(test)]
+mod incoming_direction_tests {
+    use super::{horizon::PaymentOp, is_incoming};
+
+    const MERCHANT: &str = "GA7QYNF7SOWQ3GLR2BGMZEHXAVIRZA4KVWLTJJFC7MGXUA74P7UJVSGZ";
+    const OTHER: &str = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
+
+    fn payment(from: &str, to: &str) -> PaymentOp {
+        let body = format!(
+            r#"{{"id":"1","paging_token":"1","type":"payment","transaction_hash":"deadbeef","from":"{from}","to":"{to}","amount":"1.0000000","asset_type":"native"}}"#
+        );
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[test]
+    fn payment_to_merchant_is_incoming() {
+        assert!(is_incoming(&payment(OTHER, MERCHANT), MERCHANT));
+    }
+
+    #[test]
+    fn payment_from_merchant_to_other_is_outgoing() {
+        assert!(!is_incoming(&payment(MERCHANT, OTHER), MERCHANT));
+    }
+
+    #[test]
+    fn self_payment_counts_as_incoming() {
+        // Funds land on the merchant's own account, so it is recorded as
+        // incoming, same as any other payment whose destination is the merchant.
+        assert!(is_incoming(&payment(MERCHANT, MERCHANT), MERCHANT));
     }
 }
 
