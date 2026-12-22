@@ -333,25 +333,30 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
             }
         }
     };
-    if cursor == "now" {
-        match horizon.resolve_now_cursor(&merchant_address).await {
-            Ok(c) => {
-                cursor = c;
-                tracing::info!(merchant_id = %merchant_id, cursor, "resolved 'now' cursor to current head");
-                if let Err(err) = cursor_key.set(&store, &cursor).await {
-                    tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to persist initial cursor — will retry via next matched payment");
-                }
-            }
-            Err(err) => {
-                tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve 'now' cursor — will retry next poll");
-            }
-        }
-    }
-
     let mut pending_checks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let horizon_ref = &horizon;
+    let address: &str = &merchant_address;
+    let store_ref = &store;
+    let cursor_key_ref = &cursor_key;
 
     loop {
         record_tick();
+        // Resolve 'now' inside the loop, not once before it: a failed resolve
+        // must be retried, and payments_since must never see the literal
+        // 'now' (Horizon would return only ops after this request, silently
+        // skipping anything that lands between polls).
+        if let Err(err) = advance_now_cursor(
+            &mut cursor,
+            move || horizon_ref.resolve_now_cursor(address),
+            move |c: String| async move { cursor_key_ref.set(store_ref, &c).await },
+        )
+        .await
+        {
+            tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve 'now' cursor — backing off and retrying; no poll until resolved");
+            tokio::time::sleep(backoff).await;
+            continue;
+        }
+
         match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks).await {
             Ok(_found) => {
                 // watch-all runs indefinitely, unlike watch()'s bounded
@@ -368,6 +373,31 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
             }
         }
     }
+}
+
+// If `cursor` is still the literal 'now', replace it with the account's
+// current head via `resolve` and persist it via `persist`. Errors from
+// `resolve` propagate so the caller can back off and retry on the next
+// iteration with the cursor still 'now'. A persist failure is only logged:
+// the resolved cursor is already correct in memory, and poll_once persists
+// the cursor again on every matched payment anyway.
+async fn advance_now_cursor<R, RFut, P, PFut>(cursor: &mut String, resolve: R, persist: P) -> Result<()>
+where
+    R: FnOnce() -> RFut,
+    RFut: std::future::Future<Output = Result<String>>,
+    P: FnOnce(String) -> PFut,
+    PFut: std::future::Future<Output = Result<()>>,
+{
+    if cursor.as_str() != "now" {
+        return Ok(());
+    }
+    let resolved = resolve().await?;
+    tracing::info!(cursor = %resolved, "resolved 'now' cursor to current head");
+    *cursor = resolved.clone();
+    if let Err(err) = persist(resolved).await {
+        tracing::warn!(error = %err, "failed to persist initial cursor — will retry via next matched payment");
+    }
+    Ok(())
 }
 
 // One polling pass for one merchant: fetch whatever's new since `cursor`,
@@ -687,6 +717,64 @@ async fn await_pending_checks(pending_checks: Vec<tokio::task::JoinHandle<()>>) 
         if let Err(err) = handle.await {
             tracing::warn!(error = %err, "a background compliance check task panicked");
         }
+    }
+}
+
+#[cfg(test)]
+mod now_cursor_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    // Reproduces issue #518: Horizon fails once during the initial 'now'
+    // resolve. The cursor must not stay 'now' — the next attempt has to
+    // resolve it and persist the numeric head.
+    #[tokio::test]
+    async fn transient_resolve_failure_then_success_persists_a_numeric_cursor() {
+        let mut cursor = "now".to_string();
+        let attempts = Cell::new(0u32);
+        let persisted = RefCell::new(Vec::<String>::new());
+
+        let resolve = || async {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                bail!("horizon unreachable");
+            }
+            Ok("123456".to_string())
+        };
+        let persist = |c: String| async {
+            persisted.borrow_mut().push(c);
+            Ok(())
+        };
+
+        // First loop iteration: resolve fails, caller backs off and retries.
+        assert!(advance_now_cursor(&mut cursor, resolve, persist).await.is_err());
+        assert_eq!(cursor, "now", "a failed resolve must leave the cursor as 'now' so it is retried");
+        assert!(persisted.borrow().is_empty());
+
+        // Next iteration: resolve succeeds.
+        let resolve = || async {
+            attempts.set(attempts.get() + 1);
+            Ok("123456".to_string())
+        };
+        let persist = |c: String| async {
+            persisted.borrow_mut().push(c);
+            Ok(())
+        };
+        advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
+
+        assert_eq!(cursor, "123456");
+        assert_eq!(*persisted.borrow(), vec!["123456".to_string()]);
+        assert_eq!(attempts.get(), 2);
+    }
+
+    // Once the cursor is numeric, resolve must never run again.
+    #[tokio::test]
+    async fn numeric_cursor_is_left_alone_without_resolving() {
+        let mut cursor = "42".to_string();
+        let resolve = || async { panic!("resolve must not be called for a numeric cursor") };
+        let persist = |_c: String| async { panic!("persist must not be called for a numeric cursor") };
+        advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
+        assert_eq!(cursor, "42");
     }
 }
 

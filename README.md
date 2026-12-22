@@ -261,7 +261,7 @@ This table lists every route in `src/admin/admin.controller.ts`, and every route
 | `GET` | `/admin/fee-revenue/daily` 🔐 | — | Daily fee revenue series |
 | `GET` | `/admin/users` 🔐 | — | Every payer address, with payment count and volume across all statuses |
 | `GET` | `/admin/wallets` 🔐 | — | Every address in the system with its roles (merchant, payer, blocked), in one directory |
-| `GET` | `/admin/exchange-rate/live` 🔐 | — | Current XLM and EURC to USD rates used for fee math |
+| `GET` | `/admin/exchange-rate/live` 🔐 | — | Display-only live XLM/USDC and EURC/USDC mid rates (`{ xlm, eurc }`); not used to convert payments |
 | `GET` | `/admin/exchange-rate/conversions` 🔐 | — | Rates applied to individual payments |
 | `GET` | `/admin/referrals` 🔐 | — | Referral attributions and reward status |
 | `GET` | `/admin/bazaar-listings` 🔐 | — | x402 Bazaar submissions awaiting review |
