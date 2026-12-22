@@ -57,7 +57,7 @@ export class BazaarController {
   })
   @ApiBody(zodBody(submitListingSchema, 'Submit listing request'))
   @ApiResponse({ status: 201, description: 'Listing submitted for review.' })
-  @ApiResponse({ status: 422, description: 'Validation error (URL must be https, description required, etc.).' })
+  @ApiResponse({ status: 400, description: 'Validation error (URL must be https, description required, etc.).' })
   submit(@Body(new ZodValidationPipe(submitListingSchema)) body: z.infer<typeof submitListingSchema>) {
     return this.bazaar.submit(body);
   }

@@ -21,6 +21,8 @@ export class WebhookDeliverySweeperService {
     await runCronJob('webhook-delivery-sweep', this.logger, async () => {
       const client = await pool.connect();
       try {
+        await this.webhooks.enqueuePendingPaymentEvents();
+        await this.webhooks.deliverDue();
         const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
           WEBHOOK_LOCK_KEY,
         ]);
