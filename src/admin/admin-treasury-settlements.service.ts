@@ -79,7 +79,9 @@ export class AdminTreasurySettlementsService {
       .build();
     const sim = await server.simulateTransaction(tx);
     if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
-      throw new Error(`get_settlement simulation failed for settlement ${onchainSettlementId} (likely NotFound)`);
+      const detail = rpc.Api.isSimulationError(sim) ? sim.error : 'no result';
+      if (/NotFound/i.test(detail)) throw new NotFoundException('settlement not found on-chain');
+      throw new BadRequestException(`get_settlement simulation failed for settlement ${onchainSettlementId}: ${detail}`);
     }
     const settlement = scValToNative(sim.result.retval) as {
       merchant: string;
@@ -264,8 +266,24 @@ export class AdminTreasurySettlementsService {
       throw new BadRequestException('the signed transaction is not the one Konfirm built for this request');
     }
 
+    // Atomically claim the build (#453) so only one concurrent submit of the
+    // same build token ever reaches sendTransaction.
+    const { rows: claimed } = await pool.query(
+      `UPDATE treasury_settlement_builds SET status = 'submitting'
+       WHERE id = $1 AND status = 'pending' AND expires_at > NOW()
+       RETURNING id`,
+      [buildToken],
+    );
+    if (claimed.length === 0) throw new ConflictException('this build is already being submitted or is no longer pending');
+
     const server = new rpc.Server(RPC_URL);
-    const sendResult = await server.sendTransaction(tx);
+    let sendResult: Awaited<ReturnType<rpc.Server['sendTransaction']>>;
+    try {
+      sendResult = await server.sendTransaction(tx);
+    } catch (err) {
+      await this.markBuildFailed(buildToken, 'send:error');
+      throw err;
+    }
     if (sendResult.status !== 'PENDING') {
       await this.markBuildFailed(buildToken, `send:${sendResult.status}`);
       throw new BadRequestException({ message: 'the network rejected the transaction', status: sendResult.status });
@@ -280,7 +298,7 @@ export class AdminTreasurySettlementsService {
       });
     }
 
-    await pool.query(`UPDATE treasury_settlement_builds SET status = 'submitted', submitted_at = NOW() WHERE id = $1`, [buildToken]);
+    await pool.query(`UPDATE treasury_settlement_builds SET status = 'submitted', submitted_at = NOW() WHERE id = $1 AND status = 'submitting'`, [buildToken]);
 
     // propose_settlement assigns its own id, only known from the confirmed
     // return value; approve/execute already knew theirs at build time.
@@ -305,7 +323,7 @@ export class AdminTreasurySettlementsService {
 
   private async markBuildFailed(buildToken: string, detail: string): Promise<void> {
     await pool.query(
-      `UPDATE treasury_settlement_builds SET status = 'failed', submission_error = $2 WHERE id = $1 AND status = 'pending'`,
+      `UPDATE treasury_settlement_builds SET status = 'failed', submission_error = $2 WHERE id = $1 AND status = 'submitting'`,
       [buildToken, detail],
     );
   }

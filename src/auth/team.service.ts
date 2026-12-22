@@ -13,8 +13,10 @@ import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import { pool } from '../db/pool';
 import { resolveSessionSecret } from '../common/secrets';
+import { buildAppUrl } from '../common/app-url';
 import { MAILER, Mailer } from '../mail/mailer';
 import { normalizeEmail, MerchantClaims } from './auth.service';
+import { LoginAttempts } from '../common/login-attempts';
 
 const JWT_SECRET = resolveSessionSecret('JWT_SECRET', 'dev-only-insecure-secret-change-me');
 const TOKEN_TTL = '30d';
@@ -33,6 +35,7 @@ const DUMMY_PASSWORD_HASH = bcrypt.hashSync('timing-equaliser-not-a-real-passwor
 @Injectable()
 export class TeamService {
   private readonly logger = new Logger(TeamService.name);
+  private readonly memberLoginAttempts = new LoginAttempts();
 
   constructor(@Inject(MAILER) private readonly mailer: Mailer) {}
 
@@ -78,6 +81,10 @@ export class TeamService {
       throw new ConflictException('this email is already a team member');
     }
 
+    // Resolve the app URL before touching the invite table so a misconfigured
+    // production deploy fails the request instead of inserting a dead invite.
+    const appUrl = buildAppUrl();
+
     // Invalidate any pending invite for this (merchant, email) so the
     // recipient only has one live link at a time.
     await pool.query(
@@ -93,7 +100,6 @@ export class TeamService {
       [merchantId, email, role, sha256(rawToken), invitedByMemberId, INVITE_TTL_HOURS],
     );
 
-    const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
     const { rows: merchantNameRows } = await pool.query('SELECT name FROM merchants WHERE id = $1', [merchantId]);
     const merchantName = merchantNameRows[0]?.name ?? 'your team';
 
@@ -125,7 +131,7 @@ export class TeamService {
   ): Promise<{ token: string; member: Omit<MerchantClaims, 'sv'> }> {
     const { rows } = await pool.query(
       `UPDATE member_invites SET accepted_at = NOW()
-       WHERE token_hash = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE token_hash = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        RETURNING id, merchant_id, email, role, invited_by`,
       [sha256(rawToken)],
     );
@@ -177,6 +183,9 @@ export class TeamService {
     password: string,
   ): Promise<{ token: string; member: Omit<MerchantClaims, 'sv'> }> {
     email = normalizeEmail(email);
+    const account = `member:${email}`;
+    this.memberLoginAttempts.assertNotLocked(account);
+
     const { rows } = await pool.query(
       `SELECT mm.id, mm.merchant_id, mm.email, mm.name, mm.role,
               mm.password_hash, mm.session_version,
@@ -190,9 +199,16 @@ export class TeamService {
     const invalid = () => new UnauthorizedException('invalid email or password');
     if (rows.length === 0) {
       await bcrypt.compare(password, DUMMY_PASSWORD_HASH);
+      this.memberLoginAttempts.recordFailure(account);
       throw invalid();
     }
 
+    const member = rows[0];
+    const ok = await bcrypt.compare(password, member.password_hash);
+    if (!ok) {
+      this.memberLoginAttempts.recordFailure(account);
+      throw invalid();
+/* … truncated 72 chars — edit only what you need near the top … */
     // If the same email is a member of multiple merchants, we use the first
     // match — in practice this is extremely uncommon, and the accept-invite
     // flow uses team-specific tokens, not email-only logins, for that case.
@@ -246,11 +262,7 @@ export class TeamService {
       throw new ForbiddenException('only owners can remove team members');
     }
 
-    const { rows: targetRows } = await pool.query(
-      `SELECT id, role FROM merchant_members WHERE id = $1 AND merchant_id = $2`,
-      [targetMemberId, merchantId],
-    );
-    if (targetRows.length === 0) throw new NotFoundException('member not found');
+    this.memberLoginAttempts.recordSuccess(account);
 
     // Prevent removing the last owner — someone must be able to manage the account.
     if (targetRows[0].role === 'owner') {
@@ -271,11 +283,33 @@ export class TeamService {
     const { rows } = await pool.query(
       `SELECT id, email, role, expires_at, created_at
        FROM member_invites
-       WHERE merchant_id = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE merchant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        ORDER BY created_at DESC`,
       [merchantId],
     );
     return rows;
+  }
+
+  // Revoke an open invite so its link can no longer be accepted. Owner-only,
+  // like invite/removeMember. Only unaccepted, unexpired, not-yet-revoked
+  // invites for this merchant match; anything else is a 404.
+  async revokeInvite(actingMemberId: string, merchantId: string, inviteId: string): Promise<void> {
+    const { rows: actorRows } = await pool.query(
+      `SELECT role FROM merchant_members WHERE id = $1 AND merchant_id = $2`,
+      [actingMemberId, merchantId],
+    );
+    if (!actorRows[0]) throw new ForbiddenException('member not found');
+    if (actorRows[0].role !== 'owner') {
+      throw new ForbiddenException('only owners can revoke team invites');
+    }
+
+    const { rows } = await pool.query(
+      `UPDATE member_invites SET revoked_at = NOW()
+       WHERE id = $1 AND merchant_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+       RETURNING id`,
+      [inviteId, merchantId],
+    );
+    if (rows.length === 0) throw new NotFoundException('invite not found');
   }
 
   // One-time bootstrap for merchants who signed up via the standard signup
@@ -319,27 +353,19 @@ export class TeamService {
     // Fetch stellar_base_address from the parent merchant for the JWT.
     const { rows: mRows } = await pool.query('SELECT stellar_base_address FROM merchants WHERE id = $1', [merchantId]);
     const claims: MerchantClaims = {
-      id: merchantId,
-      email,
-      name,
-      stellar_base_address: mRows[0]?.stellar_base_address ?? null,
-      member_id: memberId,
-      role: 'owner',
+      id: member.merchant_id,
+      email: member.email,
+      name: member.name,
+      stellar_base_address: member.stellar_base_address ?? null,
+      member_id: member.id,
+      role: member.role,
     };
-
-    return { token: this.issueToken(claims, sessionVersion), memberId };
+    const token = this.issueToken(claims, member.session_version);
+    const { sv: _sv, ...publicMember } = { ...claims, sv: member.session_version };
+    return { token, member: publicMember };
   }
 
   private issueToken(claims: MerchantClaims, sessionVersion: number): string {
-    const payload: Record<string, unknown> = {
-      id: claims.id,
-      email: claims.email,
-      name: claims.name,
-      stellar_base_address: claims.stellar_base_address,
-      sv: sessionVersion,
-    };
-    if (claims.member_id) payload.member_id = claims.member_id;
-    if (claims.role)      payload.role      = claims.role;
-    return jwt.sign(payload, JWT_SECRET, { expiresIn: TOKEN_TTL });
+    return jwt.sign({ ...claims, sv: sessionVersion }, JWT_SECRET, { expiresIn: TOKEN_TTL });
   }
 }

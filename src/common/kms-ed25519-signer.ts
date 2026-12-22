@@ -1,5 +1,7 @@
 import { KMSClient, GetPublicKeyCommand, SignCommand } from '@aws-sdk/client-kms';
+import { createHash } from 'node:crypto';
 import { StrKey, Transaction } from '@stellar/stellar-sdk';
+import { StrKey, TransactionBuilder } from '@stellar/stellar-sdk';
 import type { Ed25519Signer } from '@x402/stellar';
 
 // Written out explicitly rather than imported: @x402/stellar's own
@@ -46,13 +48,10 @@ const MESSAGE_TYPE = 'RAW';
  * channel.service.ts already documents for why it lets the SDK do this
  * part rather than reimplementing it.
  *
- * signAuthEntry has no live call site in this codebase today (the
- * facilitator only ever calls signTransaction -- traced every call site in
- * channel.service.ts and x402.service.ts before writing this) but is
- * implemented to satisfy the Ed25519Signer type and
- * isFacilitatorStellarSigner's guard; it intentionally throws rather than
- * silently misbehaving; wire it up for real if/when the facilitator ever
- * needs to sign an auth entry on its own behalf.
+ * signAuthEntry is used by PaymentAttestationService (via contract.Client)
+ * to sign the facilitator's own auth entry during record_payment. It mirrors
+ * basicNodeSigner.signAuthEntry: base64-decode the preimage, SHA-256 hash it,
+ * sign the hash with KMS, and return the base64 signature.
  */
 export async function createKmsEd25519Signer(keyId: string): Promise<Ed25519Signer> {
   const client = new KMSClient({});
@@ -64,7 +63,11 @@ export async function createKmsEd25519Signer(keyId: string): Promise<Ed25519Sign
       return { signedTxXdr: xdr, error: { message: 'networkPassphrase is required to sign' } };
     }
     try {
-      const tx = new Transaction(xdr, networkPassphrase);
+      // fromXDR handles both envelopeTypeTx/envelopeTypeTxV0 and
+      // envelopeTypeTxFeeBump, unlike the Transaction constructor which
+      // throws on fee-bump envelopes. Both Transaction and
+      // FeeBumpTransaction expose hash() and addSignature().
+      const tx = TransactionBuilder.fromXDR(xdr, networkPassphrase);
       const signature = await signWithKms(client, keyId, Buffer.from(tx.hash()));
       tx.addSignature(address, signature.toString('base64'));
       return { signedTxXdr: tx.toXDR(), signerAddress: address };
@@ -73,12 +76,18 @@ export async function createKmsEd25519Signer(keyId: string): Promise<Ed25519Sign
     }
   }
 
-  async function signAuthEntry(_authEntry: string, _opts?: SignAuthEntryOpts): Promise<SignAuthEntryResult> {
-    throw new Error(
-      'createKmsEd25519Signer: signAuthEntry has no implementation yet -- the facilitator has never needed ' +
-        'to call this in practice (it only ever signs full transactions as source/fee-payer). Implement ' +
-        'against the auth-entry preimage hashing helper in @stellar/stellar-sdk/contract before relying on this.',
-    );
+  async function signAuthEntry(authEntry: string, _opts?: SignAuthEntryOpts): Promise<SignAuthEntryResult> {
+    try {
+      const preimage = Buffer.from(authEntry, 'base64');
+      const hash = createHash('sha256').update(preimage).digest();
+      const signature = await signWithKms(client, keyId, hash);
+      return { signedAuthEntry: signature.toString('base64'), signerAddress: address };
+    } catch (err) {
+      return {
+        signedAuthEntry: authEntry,
+        error: { message: err instanceof Error ? err.message : String(err) },
+      };
+    }
   }
 
   // Cast justified: the shapes above are copied verbatim from the real

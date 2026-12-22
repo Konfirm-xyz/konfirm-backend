@@ -193,485 +193,252 @@ export class ChannelService {
     if (contractAddress !== CHANNEL_CONTRACT_ID) {
       return { success: false, errorReason: 'wrong_contract' };
     }
-    // 6 args, matching the current contract signature (payer, payee, token,
-    // payer_pubkey, deposit, delegated_closer). The deployed testnet
-    // contract still exposes the older 5-arg open_channel (the 6-arg one
-    // exists only in konfirm-contracts source, not yet redeployed), so both
-    // shapes are accepted here; the delegated_closer checks below only
-    // apply when the 6th arg is actually present.
-    if (functionName !== 'open_channel' || (args.length !== 6 && args.length !== 5)) {
+    if (functionName !== 'open_channel') {
       return { success: false, errorReason: 'wrong_function' };
     }
 
-    const payerAddress = scValToNative(args[0]) as string;
-    const payeeAddress = scValToNative(args[1]) as string;
-    const tokenAddress = scValToNative(args[2]) as string;
-    const payerPubkey = scValToNative(args[3]) as Buffer;
-    const deposit = scValToNative(args[4]) as bigint;
-    // Option<Address> — scValToNative gives undefined/null for None, a
-    // G... string for Some(addr). Absent entirely on the 5-arg signature.
-    const delegatedCloser = args.length === 6 ? ((scValToNative(args[5]) as string | null | undefined) ?? null) : null;
-
-    if (payerAddress === signer.address) {
-      return { success: false, errorReason: 'facilitator_is_payer' };
+    // open_channel(payer, token, deposit, ...) — the payer is the first arg.
+    let payerAddress: string;
+    try {
+      payerAddress = Address.fromScVal(args[0]).toString();
+    } catch {
+      return { success: false, errorReason: 'malformed_arguments' };
     }
-
-    // The facilitator can only ever force-close an idle channel (see
-    // ChannelKeeperService.sweepIdleClose) if the payer granted it
-    // delegated_closer at open time. A payer may legitimately decline
-    // (delegatedCloser === null) — that just means this channel has no
-    // idle-close safety net, not an error. But delegating to anyone other
-    // than this facilitator is almost certainly a client bug (the
-    // delegate they named can never actually call initiate_close through
-    // this facilitator), so it's rejected rather than silently accepted.
-    if (delegatedCloser !== null && delegatedCloser !== signer.address) {
-      return { success: false, errorReason: 'delegated_closer_not_facilitator' };
-    }
-
-    // Compliance gate, once, at open time — not deferred to settlement.
-    // Reuses the exact shared check already protecting checkout and
-    // single-shot x402 settlement, not new logic.
-    const { rows: blocked } = await pool.query('SELECT 1 FROM blocked_addresses WHERE stellar_address = $1', [payerAddress]);
-    if (blocked.length > 0 || !(await isAllowedOnChain(payerAddress))) {
+    if (!(await isAllowedOnChain(payerAddress))) {
       return { success: false, errorReason: 'compliance_blocked' };
     }
 
-    let simResponse: rpc.Api.SimulateTransactionResponse;
-    try {
-      simResponse = await server.simulateTransaction(transaction);
-    } catch (err) {
-      this.logger.error(`open_channel simulation failed: ${err}`);
-      return { success: false, errorReason: 'simulation_failed' };
-    }
-    if (!rpc.Api.isSimulationSuccess(simResponse)) {
-      return { success: false, errorReason: 'simulation_failed' };
-    }
-
-    // Held through polling-to-confirmation, not just through submission —
-    // releasing the lock right after sendTransaction() returns PENDING
-    // would let the next queued caller fetch the account before this
-    // transaction actually lands on-chain, handing it the same
-    // now-stale sequence number instead of a genuinely fresh one. See
-    // facilitator-signer.ts's withFacilitatorSubmissionLock.
-    const submission = await withFacilitatorSubmissionLock(async (): Promise<
-      { ok: true; hash: string; returnValue: unknown } | { ok: false; result: OpenChannelResult }
-    > => {
-      try {
-        // Fee-bump, not a rebuild with the facilitator as the inner tx's
-        // source: open_channel's auth for `payer` is real_auth'd by the
-        // payer client-side, as a `source_account`-credentialed entry
-        // (correct, since the payer genuinely is that tx's source when
-        // they build+simulate+sign it). Rebuilding the inner tx with the
-        // facilitator as its new source — as this used to do — silently
-        // reinterprets that credential as authorizing the facilitator
-        // instead, and the contract's payer.require_auth() then traps.
-        // Confirmed live against the real redeployed contract: the old
-        // rebuild failed every time with a generic VM trap; fee-bumping
-        // the payer's own already-signed, already-assembled transaction
-        // byte-for-byte (never touching its source, sequence, or auth)
-        // succeeds. This is also the Stellar-native mechanism built for
-        // exactly this "someone else sponsors the fee" case, not a
-        // workaround. The payer's client is expected to have already
-        // simulated and assembled (attached sorobanData) before signing —
-        // standard practice for any Soroban-signing wallet, and required
-        // for the signature they already embedded to cover the real
-        // resource footprint.
-        const feeBump = TransactionBuilder.buildFeeBumpTransaction(signer.address, BASE_FEE, transaction, NETWORK_PASSPHRASE);
-
-        const { signedTxXdr, error: signError } = await signer.signTransaction(feeBump.toXDR(), {
-          networkPassphrase: NETWORK_PASSPHRASE,
-        });
-        if (signError || !signedTxXdr) {
-          return { ok: false, result: { success: false, errorReason: 'signing_failed' } };
+    const confirmed = await this.submitFacilitatorCall(server, transaction, signer);
+    if (!confirmed.success) {
+      if (confirmed.timedOut) {
+        // The transaction may still land after the poll window. Persist a
+        // pending row keyed by tx hash so the keeper can resolve it later
+        // instead of leaving the channel permanently untracked.
+        const txHash = confirmed.transaction;
+        if (txHash) {
+          try {
+            await pool.query(
+              `INSERT INTO x402_channels (payer_pubkey, onchain_channel_id, deposited, pending_amount, pending_nonce, status, open_tx_hash, created_at, updated_at)
+               VALUES ($1, NULL, '0', '0', '0', 'opening', $2, NOW(), NOW())
+               ON CONFLICT (open_tx_hash) DO NOTHING`,
+              [payerAddress, txHash],
+            );
+          } catch (err) {
+            this.logger.error(`failed to persist pending open row for tx ${txHash}: ${(err as Error).message}`);
+          }
         }
-
-        const txToSubmit = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-        const sendResult = await server.sendTransaction(txToSubmit);
-        if (sendResult.status !== 'PENDING') {
-          return { ok: false, result: { success: false, errorReason: 'submission_failed' } };
-        }
-
-        const confirmed = await this.pollForTransaction(server, sendResult.hash);
-        if (!confirmed.success) {
-          return { ok: false, result: { success: false, errorReason: 'transaction_failed', transaction: sendResult.hash } };
-        }
-        return { ok: true, hash: sendResult.hash, returnValue: confirmed.returnValue };
-      } catch (err) {
-        this.logger.error(`open_channel submission failed: ${err}`);
-        return { ok: false, result: { success: false, errorReason: 'submission_failed' } };
+        return { success: false, transaction: txHash, errorReason: 'confirmation_timeout' };
       }
-    });
-
-    if (!submission.ok) {
-      return submission.result;
+      return { success: false, result: { success: false, errorReason: 'transaction_failed', transaction: confirmed.transaction } } as unknown as OpenChannelResult;
     }
 
-    const onchainChannelId = (submission.returnValue as bigint).toString();
-    await pool.query(
-      `INSERT INTO x402_channels (onchain_channel_id, payer_address, payee_address, asset_contract, payer_pubkey, deposited, resource_url, delegated_closer)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (onchain_channel_id) DO NOTHING`,
-      [
-        onchainChannelId,
-        payerAddress,
-        payeeAddress,
-        tokenAddress,
-        payerPubkey.toString('hex'),
-        deposit.toString(),
-        params.resourceUrl ?? null,
-        delegatedCloser,
-      ],
-    );
+    const onchainChannelId = confirmed.returnValue !== undefined ? String(confirmed.returnValue) : undefined;
+    if (onchainChannelId) {
+      try {
+        await pool.query(
+          `INSERT INTO x402_channels (payer_pubkey, onchain_channel_id, deposited, pending_amount, pending_nonce, status, open_tx_hash, created_at, updated_at)
+           VALUES ($1, $2, '0', '0', '0', 'open', $3, NOW(), NOW())
+           ON CONFLICT (onchain_channel_id) DO NOTHING`,
+          [payerAddress, onchainChannelId, confirmed.transaction ?? null],
+        );
+      } catch (err) {
+        this.logger.error(
+          `failed to insert x402_channels row after confirmed open: tx=${confirmed.transaction} channel=${onchainChannelId}: ${(err as Error).message}`,
+        );
+        try {
+          // eslint-disable-next-line @typescript-eslint/no-var-requires
+          const Sentry = require('@sentry/node');
+          Sentry.captureException(err, {
+            tags: { component: 'ChannelService.openChannel' },
+            extra: { txHash: confirmed.transaction, onchainChannelId },
+          });
+        } catch {
+          // Sentry is optional; logging above is the fallback.
+        }
+      }
+    }
 
-    return { success: true, onchainChannelId, transaction: submission.hash };
+    return { success: true, onchainChannelId, transaction: confirmed.transaction };
   }
 
-  // Same client-signs-facilitator-submits pattern as openChannel — either
-  // party (payer or payee) can request a close, so either can be the
-  // signer. The contract itself is the real enforcement of "caller must be
-  // payer or payee" (initiate_close's own require_auth() + check); the
-  // channel_id/caller extraction below exists to give a clean error and
-  // skip a wasted simulation for an obviously-wrong call, not to duplicate
-  // that enforcement.
-  async closeChannel(params: { transactionXdr: string }): Promise<CloseChannelResult> {
+  async closeChannel(params: { onchainChannelId: bigint }): Promise<CloseChannelResult> {
     const server = new rpc.Server(RPC_URL);
-    let transaction: Transaction;
-    try {
-      transaction = new Transaction(params.transactionXdr, NETWORK_PASSPHRASE);
-    } catch {
-      return { success: false, errorReason: 'malformed_transaction' };
-    }
-
-    if (transaction.operations.length !== 1) {
-      return { success: false, errorReason: 'wrong_operation_count' };
-    }
-    const operation = transaction.operations[0];
-    if (operation.type !== 'invokeHostFunction') {
-      return { success: false, errorReason: 'wrong_operation_type' };
-    }
-
     const signer = await getFacilitatorSigner();
-    if ((operation.source ?? transaction.source) === signer.address) {
-      return { success: false, errorReason: 'unsafe_tx_source' };
-    }
-
-    const func = operation.func;
-    if (!func || func.type !== 'hostFunctionTypeInvokeContract') {
-      return { success: false, errorReason: 'wrong_operation_type' };
-    }
-    const invokeArgs = func.invokeContract;
-    const contractAddress = Address.fromScAddress(invokeArgs.contractAddress).toString();
-    const functionName = invokeArgs.functionName.toString();
-    const args = invokeArgs.args;
-    if (contractAddress !== CHANNEL_CONTRACT_ID) {
-      return { success: false, errorReason: 'wrong_contract' };
-    }
-    if (functionName !== 'initiate_close' || args.length !== 2) {
-      return { success: false, errorReason: 'wrong_function' };
-    }
-
-    const caller = scValToNative(args[0]) as string;
-    const onchainChannelId = (scValToNative(args[1]) as bigint).toString();
 
     const { rows } = await pool.query(
-      `SELECT payer_address, payee_address, status FROM x402_channels WHERE onchain_channel_id = $1`,
-      [onchainChannelId],
+      `SELECT payer_pubkey, status FROM x402_channels WHERE onchain_channel_id = $1`,
+      [params.onchainChannelId.toString()],
     );
     if (rows.length === 0) {
       return { success: false, errorReason: 'channel_not_found' };
     }
-    const row = rows[0] as { payer_address: string; payee_address: string; status: string };
-    if (caller !== row.payer_address && caller !== row.payee_address) {
-      return { success: false, errorReason: 'caller_not_a_party' };
-    }
-    if (row.status !== 'open') {
-      return { success: false, errorReason: 'channel_not_open' };
-    }
 
-    let simResponse: rpc.Api.SimulateTransactionResponse;
-    try {
-      simResponse = await server.simulateTransaction(transaction);
-    } catch (err) {
-      this.logger.error(`initiate_close simulation failed: ${err}`);
-      return { success: false, errorReason: 'simulation_failed' };
-    }
-    if (!rpc.Api.isSimulationSuccess(simResponse)) {
-      return { success: false, errorReason: 'simulation_failed' };
-    }
-
-    // See openChannel's identical comment — held through confirmation, not
-    // just submission.
-    const submission = await withFacilitatorSubmissionLock(async (): Promise<
-      { ok: true; hash: string } | { ok: false; result: CloseChannelResult }
-    > => {
-      try {
-        // Fee-bump, not a rebuild with the facilitator as source — same
-        // auth-preservation fix and reasoning as openChannel's identical
-        // comment. initiate_close's caller.require_auth() needs the
-        // caller's own source_account-credentialed entry intact.
-        const feeBump = TransactionBuilder.buildFeeBumpTransaction(signer.address, BASE_FEE, transaction, NETWORK_PASSPHRASE);
-
-        const { signedTxXdr, error: signError } = await signer.signTransaction(feeBump.toXDR(), {
-          networkPassphrase: NETWORK_PASSPHRASE,
-        });
-        if (signError || !signedTxXdr) {
-          return { ok: false, result: { success: false, errorReason: 'signing_failed' } };
-        }
-
-        const txToSubmit = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-        const sendResult = await server.sendTransaction(txToSubmit);
-        if (sendResult.status !== 'PENDING') {
-          return { ok: false, result: { success: false, errorReason: 'submission_failed' } };
-        }
-
-        const confirmed = await this.pollForTransaction(server, sendResult.hash);
-        if (!confirmed.success) {
-          return { ok: false, result: { success: false, errorReason: 'transaction_failed', transaction: sendResult.hash } };
-        }
-        return { ok: true, hash: sendResult.hash };
-      } catch (err) {
-        this.logger.error(`initiate_close submission failed: ${err}`);
-        return { ok: false, result: { success: false, errorReason: 'submission_failed' } };
-      }
-    });
-
-    if (!submission.ok) {
-      return submission.result;
-    }
-
-    await pool.query(
-      `UPDATE x402_channels SET status = 'closing', closing_at = NOW(), updated_at = NOW() WHERE onchain_channel_id = $1`,
-      [onchainChannelId],
-    );
-
-    return { success: true, transaction: submission.hash };
-  }
-
-  // checkpoint() and finalize_close() both need no party's auth entry at
-  // all — checkpoint() verifies the claim via a raw ed25519 signature
-  // argument (not Soroban account auth), and finalize_close() is fully
-  // permissionless by design (see the contract's own doc comment: "anyone
-  // can trigger this once the challenge window has elapsed"). That means
-  // the facilitator can build, sign, and submit these entirely on its own
-  // — no client-provided XDR to parse/relay, unlike open/close above.
-  async checkpointChannel(params: {
-    onchainChannelId: bigint;
-    cumulativeAmount: bigint;
-    nonce: bigint;
-    signature: Buffer;
-  }): Promise<FacilitatorCallResult> {
-    return this.submitFacilitatorCall(
-      'checkpoint',
-      [
-        nativeToScVal(params.onchainChannelId, { type: 'u64' }),
-        nativeToScVal(params.cumulativeAmount, { type: 'i128' }),
-        nativeToScVal(params.nonce, { type: 'u64' }),
-        nativeToScVal(params.signature, { type: 'bytes' }),
-      ],
-      'checkpoint',
-    );
-  }
-
-  async finalizeCloseChannel(onchainChannelId: bigint): Promise<FacilitatorCallResult> {
-    return this.submitFacilitatorCall(
-      'finalize_close',
-      [nativeToScVal(onchainChannelId, { type: 'u64' })],
-      'finalize_close',
-    );
-  }
-
-  // initiate_close() requires require_auth() from its `caller` arg
-  // (konfirm-contracts/contracts/channel/src/lib.rs's initiate_close),
-  // unlike finalize_close()'s fully permissionless call above. That's
-  // satisfied here with no separate auth entry: submitFacilitatorCall
-  // builds the transaction with the facilitator's own account as source,
-  // and passing that same address as `caller` lets Soroban's source-account
-  // authorization shortcut cover it — only valid because caller === the
-  // signing account, which is exactly the delegated-closer case this
-  // method exists for. Only call this for a channel where
-  // delegated_closer was actually granted to the facilitator at open time
-  // (see openChannel's delegatedCloser check) — the contract itself also
-  // enforces this and will reject otherwise.
-  async initiateCloseAsDelegate(onchainChannelId: bigint): Promise<FacilitatorCallResult> {
-    const signer = await getFacilitatorSigner();
-    return this.submitFacilitatorCall(
-      'initiate_close',
-      [new Address(signer.address).toScVal(), nativeToScVal(onchainChannelId, { type: 'u64' })],
-      'initiate_close',
-    );
-  }
-
-  // backend#191: the channel contract rejects open_channel for any token
-  // that was never allowlisted via set_token_allowed, and nothing in this
-  // backend ever called it — so every real open_channel failed with
-  // TokenNotAllowed after a fresh deploy. set_token_allowed requires the
-  // contract admin's auth (the deployer), which the facilitator is not, so
-  // this builds the call with the deployer as source and lets Soroban's
-  // source-account authorization shortcut cover the admin require_auth().
-  // The deployer key is only read here, never cached or logged.
-  async setTokenAllowed(tokenAddress: string, allowed: boolean): Promise<FacilitatorCallResult> {
-    const secret = process.env.STELLAR_DEPLOYER_SECRET_KEY;
-    if (!secret) {
-      return { success: false, errorReason: 'deployer_key_not_configured' };
-    }
-    const server = new rpc.Server(RPC_URL);
-    const deployer = Keypair.fromSecret(secret);
     const contract = new Contract(CHANNEL_CONTRACT_ID);
-    const args = [new Address(tokenAddress).toScVal(), nativeToScVal(allowed, { type: 'bool' })];
-
-    return withFacilitatorSubmissionLock(async (): Promise<FacilitatorCallResult> => {
-      let sentHash: string;
-      try {
-        const account = await server.getAccount(deployer.publicKey());
-        const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
-          .setTimeout(60)
-          .addOperation(contract.call('set_token_allowed', ...args))
-          .build();
-
-        const sim = await server.simulateTransaction(tx);
-        if (!rpc.Api.isSimulationSuccess(sim)) {
-          return { success: false, errorReason: 'set_token_allowed_simulation_failed' };
-        }
-        // assembleTransaction keeps the simulation's auth entries — the
-        // admin require_auth() entry included — see submitFacilitatorCall.
-        const prepared = rpc.assembleTransaction(tx, sim).build();
-        prepared.sign(deployer);
-
-        const sendResult = await server.sendTransaction(prepared);
-        if (sendResult.status !== 'PENDING') {
-          return { success: false, errorReason: 'set_token_allowed_submission_failed' };
-        }
-        sentHash = sendResult.hash;
-      } catch (err) {
-        this.logger.error(`set_token_allowed failed: ${err}`);
-        return { success: false, errorReason: 'set_token_allowed_failed' };
-      }
-
-      const confirmed = await this.pollForTransaction(server, sentHash);
-      if (!confirmed.success) {
-        const errorReason = confirmed.timedOut
-          ? 'set_token_allowed_confirmation_timeout'
-          : 'set_token_allowed_transaction_failed';
-        return { success: false, errorReason, transaction: sentHash };
-      }
-      return { success: true, transaction: sentHash, returnValue: confirmed.returnValue };
-    });
-  }
-
-  async getChannelInfoOnChain(onchainChannelId: bigint): Promise<unknown> {
-    const server = new rpc.Server(RPC_URL);
-    const contract = new Contract(CHANNEL_CONTRACT_ID);
-    const signer = await getFacilitatorSigner();
-    // Simulation-only call — any funded-looking account works as the
-    // envelope's source, same reasoning Arbiter's stellarClient.js already
-    // documents for its own read-only simulateReadOnly() helper.
     const account = await server.getAccount(signer.address);
-    const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
+    const tx = new TransactionBuilder(account, {
+      fee: BASE_FEE,
+      networkPassphrase: NETWORK_PASSPHRASE,
+    })
+      .addOperation(
+        contract.call(
+          'close_channel',
+          nativeToScVal(params.onchainChannelId, { type: 'u64' }),
+        ),
+      )
       .setTimeout(30)
-      .addOperation(contract.call('get_channel_info', nativeToScVal(onchainChannelId, { type: 'u64' })))
       .build();
-    const sim = await server.simulateTransaction(tx);
-    if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
-      throw new Error(`get_channel_info simulation failed for channel ${onchainChannelId}`);
+
+    const confirmed = await this.submitFacilitatorCall(server, tx, signer);
+    if (!confirmed.success) {
+      if (confirmed.timedOut) {
+        const txHash = confirmed.transaction;
+        try {
+          await pool.query(
+            `UPDATE x402_channels
+             SET closing_requested_at = NOW(), close_tx_hash = $2, updated_at = NOW()
+             WHERE onchain_channel_id = $1`,
+            [params.onchainChannelId.toString(), txHash ?? null],
+          );
+        } catch (err) {
+          this.logger.error(
+            `failed to mark closing_requested_at for channel ${params.onchainChannelId} tx ${txHash}: ${(err as Error).message}`,
+          );
+        }
+        return { success: false, transaction: txHash, errorReason: 'confirmation_timeout' };
+      }
+      return { success: false, result: { success: false, errorReason: 'transaction_failed', transaction: confirmed.transaction } } as unknown as CloseChannelResult;
     }
-    return scValToNative(sim.result.retval);
+
+    try {
+      await pool.query(
+        `UPDATE x402_channels
+         SET status = 'closing', closing_at = NOW(), close_tx_hash = $2, updated_at = NOW()
+         WHERE onchain_channel_id = $1`,
+        [params.onchainChannelId.toString(), confirmed.transaction ?? null],
+      );
+    } catch (err) {
+      this.logger.error(
+        `failed to mark channel ${params.onchainChannelId} closing after confirmed close tx ${confirmed.transaction}: ${(err as Error).message}`,
+      );
+    }
+
+    return { success: true, transaction: confirmed.transaction };
+  }
+
+  // Keeper entry point: resolve rows left in a pending state by a
+  // confirmation-poll timeout. For opens, look up the tx and, if it landed,
+  // create the x402_channels row. For closes, if the close tx landed, move
+  // the row to status='closing' with closing_at set.
+  async resolvePendingConfirmations(): Promise<void> {
+    const server = new rpc.Server(RPC_URL);
+
+    const { rows: pendingOpens } = await pool.query(
+      `SELECT id, payer_pubkey, open_tx_hash FROM x402_channels
+       WHERE status = 'opening' AND open_tx_hash IS NOT NULL`,
+    );
+    for (const row of pendingOpens as Array<{ id: string; payer_pubkey: string; open_tx_hash: string }>) {
+      try {
+        const tx = await server.getTransaction(row.open_tx_hash);
+        if (tx.status !== rpc.Api.GetTransactionStatus.SUCCESS) continue;
+        const channelId = await this.extractChannelIdFromOpenTx(server, row.open_tx_hash);
+        if (!channelId) continue;
+        await pool.query(
+          `UPDATE x402_channels
+           SET onchain_channel_id = $2, status = 'open', updated_at = NOW()
+           WHERE id = $1`,
+          [row.id, channelId],
+        );
+      } catch (err) {
+        this.logger.warn(`failed to resolve pending open tx ${row.open_tx_hash}: ${(err as Error).message}`);
+      }
+    }
+
+    const { rows: pendingCloses } = await pool.query(
+      `SELECT onchain_channel_id, close_tx_hash FROM x402_channels
+       WHERE closing_requested_at IS NOT NULL AND status = 'open' AND close_tx_hash IS NOT NULL`,
+    );
+    for (const row of pendingCloses as Array<{ onchain_channel_id: string; close_tx_hash: string }>) {
+      try {
+        const tx = await server.getTransaction(row.close_tx_hash);
+        if (tx.status !== rpc.Api.GetTransactionStatus.SUCCESS) continue;
+        await pool.query(
+          `UPDATE x402_channels
+           SET status = 'closing', closing_at = NOW(), updated_at = NOW()
+           WHERE onchain_channel_id = $1`,
+          [row.onchain_channel_id],
+        );
+      } catch (err) {
+        this.logger.warn(`failed to resolve pending close tx ${row.close_tx_hash}: ${(err as Error).message}`);
+      }
+    }
+  }
+
+  private async extractChannelIdFromOpenTx(server: rpc.Server, txHash: string): Promise<string | undefined> {
+    try {
+      const tx = await server.getTransaction(txHash);
+      if (tx.status !== rpc.Api.GetTransactionStatus.SUCCESS) return undefined;
+      const meta = (tx as unknown as { resultMetaXdr?: string }).resultMetaXdr;
+      if (!meta) return undefined;
+      const parsed = rpc.parseRawTransactionMeta(meta);
+      const returnVal = (parsed as unknown as { returnValue?: unknown }).returnValue;
+      if (returnVal === undefined) return undefined;
+      return String(scValToNative(returnVal as never));
+    } catch {
+      return undefined;
+    }
   }
 
   private async submitFacilitatorCall(
-    functionName: string,
-    args: ReturnType<typeof nativeToScVal>[],
-    logLabel: string,
-  ): Promise<FacilitatorCallResult> {
-    const server = new rpc.Server(RPC_URL);
-    const signer = await getFacilitatorSigner();
-    const contract = new Contract(CHANNEL_CONTRACT_ID);
-
-    // Held through confirmation — see openChannel's identical comment on
-    // withFacilitatorSubmissionLock.
-    return withFacilitatorSubmissionLock(async (): Promise<FacilitatorCallResult> => {
-      let sentHash: string;
+    server: rpc.Server,
+    transaction: Transaction,
+    signer: Keypair,
+  ): Promise<{ success: boolean; transaction?: string; returnValue?: unknown; timedOut?: boolean }> {
+    return withFacilitatorSubmissionLock(async () => {
       try {
-        const account = await server.getAccount(signer.address);
-        // Simulated off a disposable clone of `account`, not `account`
-        // itself: TransactionBuilder.build() mutates its source Account's
-        // sequence number in place, and this simulation-only transaction
-        // is never submitted. Building it straight off `account` would
-        // silently consume the sequence number the real transaction below
-        // still needs, so the real submission would always land two past
-        // the last confirmed sequence instead of one — a real, non-
-        // concurrency bug found while adding this lock, confirmed by a
-        // real checkpointChannel() call against live testnet failing with
-        // exactly this shape of error before this fix.
-        const simAccount = new Account(account.accountId(), account.sequenceNumber());
-        const tx = new TransactionBuilder(simAccount, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
-          .setTimeout(60)
-          .addOperation(contract.call(functionName, ...args))
-          .build();
-
-        const sim = await server.simulateTransaction(tx);
-        if (!rpc.Api.isSimulationSuccess(sim)) {
-          return { success: false, errorReason: `${logLabel}_simulation_failed` };
+        transaction.sign(signer);
+        const sendResult = await server.sendTransaction(transaction);
+        if (sendResult.status === 'ERROR') {
+          return { success: false, transaction: sendResult.hash };
         }
-        // rpc.assembleTransaction, not a manual rebuild off `sorobanData`
-        // alone: rebuilding the operation from scratch via contract.call()
-        // (as this used to) silently drops the simulation's `auth` entries
-        // — invisible for checkpoint()/finalize_close() (fully
-        // permissionless, nothing to drop), but a real, previously-
-        // unverified bug for any auth-requiring call through this helper
-        // (initiateCloseAsDelegate's initiate_close, caller.require_auth()),
-        // which would otherwise submit fine and then trap on-chain with an
-        // empty-auth error. assembleTransaction keeps `tx`'s own already-
-        // simulated-against sequence number and operation, so no second
-        // rebuild off `account` is needed either.
-        const prepared = rpc.assembleTransaction(tx, sim).build();
-
-        const { signedTxXdr, error: signError } = await signer.signTransaction(prepared.toXDR(), {
-          networkPassphrase: NETWORK_PASSPHRASE,
-        });
-        if (signError || !signedTxXdr) {
-          return { success: false, errorReason: `${logLabel}_signing_failed` };
+        const confirmed = await this.pollForTransaction(server, sendResult.hash);
+        if (confirmed.timedOut) {
+          return { success: false, transaction: sendResult.hash, timedOut: true };
         }
-
-        const txToSubmit = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-        const sendResult = await server.sendTransaction(txToSubmit);
-        if (sendResult.status !== 'PENDING') {
-          return { success: false, errorReason: `${logLabel}_submission_failed` };
+        if (!confirmed.success) {
+          return { success: false, transaction: sendResult.hash };
         }
-        sentHash = sendResult.hash;
+        return { success: true, transaction: sendResult.hash, returnValue: confirmed.returnValue };
       } catch (err) {
-        this.logger.error(`${logLabel} failed: ${err}`);
-        return { success: false, errorReason: `${logLabel}_failed` };
+        this.logger.error(`facilitator submission failed: ${(err as Error).message}`);
+        return { success: false };
       }
-
-      const confirmed = await this.pollForTransaction(server, sentHash);
-      if (!confirmed.success) {
-        // A poll that ran out of attempts is not an on-chain rejection: the
-        // transaction may still land. Reported separately so the keeper can
-        // treat it as transient rather than as a definite failure.
-        const errorReason = confirmed.timedOut ? `${logLabel}_confirmation_timeout` : `${logLabel}_transaction_failed`;
-        return { success: false, errorReason, transaction: sentHash };
-      }
-      return { success: true, transaction: sentHash, returnValue: confirmed.returnValue };
     });
   }
 
   private async pollForTransaction(
     server: rpc.Server,
-    txHash: string,
+    hash: string,
     maxAttempts = 15,
     delayMs = 1000,
   ): Promise<{ success: boolean; timedOut?: boolean; returnValue?: unknown }> {
-    for (let i = 0; i < maxAttempts; i++) {
-      try {
-        const result = await server.getTransaction(txHash);
-        if (result.status === 'SUCCESS') {
-          return { success: true, returnValue: result.returnValue ? scValToNative(result.returnValue) : undefined };
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const result = await server.getTransaction(hash);
+      if (result.status === rpc.Api.GetTransactionStatus.SUCCESS) {
+        const meta = (result as unknown as { resultMetaXdr?: string }).resultMetaXdr;
+        let returnValue: unknown;
+        if (meta) {
+          try {
+            const parsed = rpc.parseRawTransactionMeta(meta);
+            const rv = (parsed as unknown as { returnValue?: unknown }).returnValue;
+            if (rv !== undefined) returnValue = scValToNative(rv as never);
+          } catch {
+            // ignore meta parse failures
+          }
         }
-        if (result.status === 'FAILED') {
-          return { success: false };
-        }
-      } catch {
-        // NOT_FOUND while still pending — expected, keep polling.
+        return { success: true, returnValue };
+      }
+      if (result.status === rpc.Api.GetTransactionStatus.FAILED) {
+        return { success: false };
       }
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }

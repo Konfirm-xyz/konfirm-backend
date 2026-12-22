@@ -31,8 +31,12 @@ export class PaymentsController {
   @ApiQuery({ name: 'linkId', required: true, description: 'Payment link UUID', type: 'string' })
   @ApiQuery({ name: 'muxed_id', required: true, description: 'Stringified u64 muxed ID reserved by the payer', type: 'string' })
   @ApiQuery({ name: 'payer', required: true, description: 'Payer Stellar G... address', type: 'string' })
-  @ApiResponse({ status: 200, description: 'Unsigned XDR transaction and fee details.' })
-  @ApiResponse({ status: 400, description: 'Missing/malformed query parameters or payer is blocked.' })
+  @ApiResponse({ status: 200, description: 'Unsigned XDR transaction ({ xdr, network_passphrase, destination }).' })
+  @ApiResponse({
+    status: 400,
+    description: 'Missing/malformed query parameters or link is not payable (inactive, expired, used up, or missing amount/address).',
+  })
+  @ApiResponse({ status: 403, description: 'Payer address is blocked from paying.' })
   @ApiResponse({ status: 404, description: 'Link not found.' })
   prepareTx(
     @Query('linkId') linkId: string,
@@ -64,10 +68,13 @@ export class PaymentsController {
   })
   @ApiQuery({ name: 'linkId', required: true, description: 'Payment link UUID', type: 'string' })
   @ApiQuery({ name: 'muxed_id', required: true, description: 'Stringified u64 muxed ID reserved by the payer', type: 'string' })
-  @ApiResponse({ status: 200, description: 'SEP-7 URI string.' })
-  @ApiResponse({ status: 400, description: 'Missing/malformed linkId or muxed_id.' })
+  @ApiResponse({ status: 200, description: 'SEP-7 URI string ({ uri }).' })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Missing/malformed linkId or muxed_id, link is not payable (inactive, expired, used up, or missing amount/address), or link carries a non-zero platform fee (use prepare-tx).',
+  })
   @ApiResponse({ status: 404, description: 'Link not found.' })
-  @ApiResponse({ status: 409, description: 'Link carries a non-zero platform fee; use prepare-tx.' })
   buildPayUri(@Query('linkId') linkId: string, @Query('muxed_id') muxedId: string) {
     if (!linkId || !muxedId) {
       throw new BadRequestException('linkId and muxed_id are both required');
@@ -119,9 +126,9 @@ export class PaymentsController {
   @ApiCookieAuth('merchant-session')
   @ApiOperation({
     summary: 'Check whether a session is reserved but not yet confirmed',
-    description: 'Drives the "waiting for payment" UI state. Returns a boolean flag.',
+    description: 'Drives the "waiting for payment" UI state. Returns a pending flag and start timestamp.',
   })
-  @ApiResponse({ status: 200, description: '{ pending: boolean }' })
+  @ApiResponse({ status: 200, description: '{ pending: boolean, since: string | null }' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   pendingMine(@Req() req: AuthedRequest) {
     return this.payments.hasPendingSession(req.merchant.id);

@@ -27,6 +27,7 @@ import { AdminExchangeRateService } from './admin-exchange-rate.service';
 import { AdminReferralsService } from './admin-referrals.service';
 import { AdminBazaarService } from './admin-bazaar.service';
 import { AdminTeamService } from './admin-team.service';
+import { AdminAdminsService } from './admin-admins.service';
 import { WebhooksModule } from '../webhooks/webhooks.module';
 
 @Module({
@@ -54,6 +55,7 @@ import { WebhooksModule } from '../webhooks/webhooks.module';
     AdminReferralsService,
     AdminBazaarService,
     AdminTeamService,
+    AdminAdminsService,
     { provide: MAILER, useFactory: () => mailerFromEnv() },
   ],
 })

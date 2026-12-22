@@ -6,6 +6,9 @@ import { AnchorClient } from '../common/anchor-client';
 import { startInteractiveOnce } from '../common/anchor-start-dedup';
 import { ANCHOR_AUTH_URL, ANCHOR_TRANSFER_SERVER, HORIZON_URL, NETWORK_PASSPHRASE } from '../common/stellar-network';
 
+// Stellar's minimum starting balance for a new account (2 × the 0.5 XLM base reserve).
+const MIN_STARTING_BALANCE_XLM = 1;
+
 // Same reference anchor as withdrawals.service.ts (see AnchorClient for the
 // shared SEP-10/SEP-24 mechanics). Deposits are the mirror direction: get
 // test USDC into a wallet, for exercising checkout without an external
@@ -63,7 +66,21 @@ export class DepositsService {
       networkPassphrase: NETWORK_PASSPHRASE,
     });
 
-    if (!asset.isNative()) {
+    let op;
+    if (asset.isNative()) {
+      // A payment to a non-existent account fails on-chain with op_no_destination,
+      // so an unfunded XLM destination has to be created with a starting balance.
+      if (await this.accountExists(to)) {
+        op = Operation.payment({ destination: to, asset, amount });
+      } else {
+        if (Number(amount) < MIN_STARTING_BALANCE_XLM) {
+          throw new BadRequestException(
+            `the destination account does not exist yet; sending it XLM to create it requires at least ${MIN_STARTING_BALANCE_XLM} XLM`,
+          );
+        }
+        op = Operation.createAccount({ destination: to, startingBalance: amount });
+      }
+    } else {
       // Not retried, deliberately: this is a user-typed destination address
       // that may simply not exist — retrying a genuine "not found" three
       // times before reporting it would just make a real mistake feel like
@@ -78,13 +95,23 @@ export class DepositsService {
       if (!hasTrustline(toBalances, asset)) {
         throw new BadRequestException('the destination wallet has no trustline for this asset yet');
       }
+      op = Operation.payment({ destination: to, asset, amount });
     }
 
-    const tx = builder
-      .addOperation(Operation.payment({ destination: to, asset, amount }))
-      .setTimeout(60)
-      .build();
+    const tx = builder.addOperation(op).setTimeout(60).build();
 
     return { xdr: tx.toXDR(), network_passphrase: NETWORK_PASSPHRASE };
+  }
+
+  // Only a 404 means "doesn't exist"; any other Horizon failure is rethrown so
+  // a network blip isn't misread as an unfunded destination.
+  private async accountExists(address: string): Promise<boolean> {
+    try {
+      await this.horizon.loadAccount(address);
+      return true;
+    } catch (err) {
+      if ((err as { response?: { status?: number } })?.response?.status === 404) return false;
+      throw err;
+    }
   }
 }

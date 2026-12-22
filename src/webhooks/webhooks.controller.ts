@@ -10,13 +10,18 @@ import { WebhooksService } from './webhooks.service';
 // the HMAC secret is replayed on every delivery — over plain http both are
 // readable by anyone on the path. http is allowed only for localhost so a
 // merchant can develop against a local receiver.
-const webhookUrlSchema = z
+export const webhookUrlSchema = z
   .string()
   .trim()
   .max(2048)
   .url()
   .refine((value) => {
-    const parsed = new URL(value);
+    let parsed: URL;
+    try {
+      parsed = new URL(value);
+    } catch {
+      return false;
+    }
     if (parsed.protocol === 'https:') return true;
     return parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
   }, 'url must be https (http is allowed only for localhost)');
@@ -26,6 +31,7 @@ const configureWebhookSchema = z.object({
   // Omitted on first configure: the server generates one and returns it once.
   secret: z.string().min(16).max(256).optional(),
   enabled: z.boolean().optional(),
+  rotate_secret: z.boolean().optional(),
 });
 
 @ApiTags('Webhooks')
@@ -67,6 +73,21 @@ export class WebhooksController {
     @Req() req: AuthedRequest,
   ) {
     return this.webhooks.upsert(req.merchant.id, body);
+  }
+
+  @Post('rotate-secret')
+  @HttpCode(200)
+  @UseGuards(AuthGuard)
+  @ApiCookieAuth('merchant-session')
+  @ApiOperation({
+    summary: 'Rotate the webhook signing secret',
+    description: 'Generates and stores a new signing secret, returning it once in the response.',
+  })
+  @ApiResponse({ status: 200, description: 'Updated configuration with the new signing secret.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 404, description: 'No webhook configured.' })
+  rotateSecret(@Req() req: AuthedRequest) {
+    return this.webhooks.rotateSecret(req.merchant.id);
   }
 
   @Delete()

@@ -1,3 +1,5 @@
+use anyhow::{bail, Context, Result};
+use crate::horizon::PaymentOp;
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
 use sqlx::postgres::PgPoolOptions;
@@ -12,8 +14,25 @@ use uuid::Uuid;
 // the commit" discipline, now against the actual schema.
 
 const DB_ACQUIRE_TIMEOUT_SECS: u64 = 10;
+const DB_MAX_CONNECTIONS_DEFAULT: u32 = 5;
+const DB_MAX_CONNECTIONS_ENV: &str = "RECONCILER_DB_MAX_CONNECTIONS";
 // A static literal: sqlx only accepts &'static str as query text.
 const DB_STATEMENT_TIMEOUT_SQL: &str = "SET statement_timeout = '30s'";
+
+/// Pure parsing of `RECONCILER_DB_MAX_CONNECTIONS`: unset means the default,
+/// anything else must be a positive integer. Kept free of env access so it's
+/// unit-testable.
+fn parse_max_connections(raw: Option<&str>) -> Result<u32> {
+    let Some(raw) = raw else {
+        return Ok(DB_MAX_CONNECTIONS_DEFAULT);
+    };
+    let n: u32 = raw
+        .trim()
+        .parse()
+        .with_context(|| format!("{DB_MAX_CONNECTIONS_ENV} must be a positive integer, got {raw:?}"))?;
+    anyhow::ensure!(n > 0, "{DB_MAX_CONNECTIONS_ENV} must be at least 1, got 0");
+    Ok(n)
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -24,6 +43,21 @@ pub struct Store {
 pub struct Merchant {
     pub id: Uuid,
     pub fee_bps: i32,
+}
+
+pub enum SeedOutcome {
+    Created(Merchant),
+    /// An existing merchant's address was overwritten (`--force`). `previous_address`
+    /// is `None` if the row had no address before.
+    Overwritten { merchant: Merchant, previous_address: Option<String> },
+}
+
+impl SeedOutcome {
+    pub fn merchant(&self) -> &Merchant {
+        match self {
+            SeedOutcome::Created(merchant) | SeedOutcome::Overwritten { merchant, .. } => merchant,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -76,8 +110,9 @@ impl Store {
         // TCP connection) blocks a store.* .await forever inside a
         // merchant's polling loop. Bounded, it surfaces as an Err the
         // supervisor already logs and backs off from.
+        let max_connections = parse_max_connections(std::env::var(DB_MAX_CONNECTIONS_ENV).ok().as_deref())?;
         let pool = PgPoolOptions::new()
-            .max_connections(5)
+            .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(DB_ACQUIRE_TIMEOUT_SECS))
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
@@ -90,27 +125,53 @@ impl Store {
             .connect(database_url)
             .await
             .context("failed to connect to Postgres")?;
+        tracing::info!(max_connections, "reconciler Postgres pool ready");
         Ok(Self { pool })
     }
 
-    pub async fn upsert_merchant_by_stellar_address(
+    /// Creates the merchant row for `email`. If one already exists, this errors
+    /// unless `force` is set, in which case its payout address is overwritten and
+    /// the previous address is returned so the caller can log the change.
+    pub async fn seed_merchant(
         &self,
         stellar_base_address: &str,
         email: &str,
         name: &str,
-    ) -> Result<Merchant> {
-        let row = sqlx::query_as::<_, (Uuid, i32)>(
+        force: bool,
+    ) -> Result<SeedOutcome> {
+        let created = sqlx::query_as::<_, (Uuid, i32)>(
             "INSERT INTO merchants (email, password_hash, name, stellar_base_address)
              VALUES ($1, 'demo-harness-no-login', $2, $3)
-             ON CONFLICT (email) DO UPDATE SET stellar_base_address = excluded.stellar_base_address
+             ON CONFLICT (email) DO NOTHING
              RETURNING id, fee_bps",
         )
         .bind(email)
         .bind(name)
         .bind(stellar_base_address)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some((id, fee_bps)) = created {
+            return Ok(SeedOutcome::Created(Merchant { id, fee_bps }));
+        }
+        if !force {
+            bail!("merchant with this email already exists");
+        }
+        // The previous address is read in the same statement as the update, so
+        // the value reported back is exactly the one this overwrote.
+        let (id, fee_bps, previous) = sqlx::query_as::<_, (Uuid, i32, Option<String>)>(
+            "WITH previous AS (
+               SELECT id, stellar_base_address FROM merchants WHERE email = $1 FOR UPDATE
+             )
+             UPDATE merchants m SET stellar_base_address = $2
+             FROM previous p
+             WHERE m.id = p.id
+             RETURNING m.id, m.fee_bps, p.stellar_base_address",
+        )
+        .bind(email)
+        .bind(stellar_base_address)
         .fetch_one(&self.pool)
         .await?;
-        Ok(Merchant { id: row.0, fee_bps: row.1 })
+        Ok(SeedOutcome::Overwritten { merchant: Merchant { id, fee_bps }, previous_address: previous })
     }
 
     pub async fn find_merchant_by_stellar_address(&self, address: &str) -> Result<Option<Merchant>> {
@@ -176,11 +237,25 @@ impl Store {
 
     /// Called by the background on-chain compliance check, never inline in
     /// the poll loop — see record_payment_if_new's doc comment for why.
+    ///
+    /// Only a row still 'paid' is flipped: if an admin already moved it
+    /// (e.g. 'refunded') while this check was running, that status wins.
+    /// The flag_reason is 'blocked_address' — the same value the local
+    /// blocklist uses, since verdict.rs/the migration CHECK have no
+    /// on-chain-specific value.
     pub async fn mark_held(&self, payment_id: Uuid) -> Result<()> {
-        sqlx::query("UPDATE payments SET status = 'held' WHERE id = $1")
-            .bind(payment_id)
-            .execute(&self.pool)
-            .await?;
+        let result = sqlx::query(
+            "UPDATE payments SET status = 'held', flag_reason = 'blocked_address' WHERE id = $1 AND status = 'paid'",
+        )
+        .bind(payment_id)
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() == 0 {
+            tracing::info!(
+                payment_id = %payment_id,
+                "compliance hold skipped — payment is no longer 'paid' (status already changed)"
+            );
+        }
         Ok(())
     }
 
@@ -257,7 +332,7 @@ impl Store {
     pub async fn record_payment_if_new(
         &self,
         merchant: &Merchant,
-        muxed_id: i64,
+        muxed_id: Option<i64>,
         muxed_address: &str,
         payer_address: &str,
         asset_code: &str,
@@ -283,14 +358,18 @@ impl Store {
         // trip to fetch the transaction.
         let ledger_sequence = ledger_sequence_from_paging_token(paging_token);
 
-        let link_id: Option<Uuid> = sqlx::query_as::<_, (Uuid,)>(
-            "SELECT link_id FROM link_sessions WHERE merchant_id = $1 AND muxed_id = $2",
-        )
-        .bind(merchant.id)
-        .bind(muxed_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .map(|(id,)| id);
+        // No muxed_id (memo-less payment) means no session, so no link.
+        let link_id: Option<Uuid> = match muxed_id {
+            Some(id) => sqlx::query_as::<_, (Uuid,)>(
+                "SELECT link_id FROM link_sessions WHERE merchant_id = $1 AND muxed_id = $2",
+            )
+            .bind(merchant.id)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|(id,)| id),
+            None => None,
+        };
 
         // A locally-blocked payer overrides any verdict: held, reason says why.
         let locally_blocked = self.is_locally_blocked(payer_address).await?;
@@ -428,6 +507,36 @@ impl Store {
         Ok(())
     }
 
+    /// Records an op the reconciler gave up on after repeated failures
+    /// (db/migrations/028_reconciler_skipped_ops.up.sql). The caller advances
+    /// the cursor past it only after this insert succeeds, so a failed insert
+    /// leaves the op to be retried rather than silently dropped.
+    pub async fn record_skipped_op(
+        &self,
+        merchant_id: Uuid,
+        op: &PaymentOp,
+        failure_count: u32,
+        last_error: &str,
+    ) -> Result<()> {
+        let cursor_key = format!("cursor:{merchant_id}");
+        let raw_operation = serde_json::to_string(op).context("failed to serialize skipped op")?;
+        sqlx::query(
+            "INSERT INTO reconciler_skipped_ops
+                (merchant_id, cursor_key, paging_token, operation_id, failure_count, last_error, raw_operation)
+             VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)",
+        )
+        .bind(merchant_id.to_string())
+        .bind(&cursor_key)
+        .bind(&op.paging_token)
+        .bind(&op.id)
+        .bind(failure_count as i32)
+        .bind(last_error)
+        .bind(&raw_operation)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// One-time migration helper, not a schema migration: carries the old
     /// single global `'cursor'` row forward as *one specific* merchant's
     /// starting point, the one that was actually being watched under the
@@ -462,17 +571,18 @@ impl Store {
         Ok(())
     }
 
-    /// Drives `watch-all`'s merchant-registry refresh loop. Mirrors
-    /// `payments.service.ts`'s own `status = 'active'` gate: a merchant
-    /// that isn't active can't receive a new payment through the normal
-    /// checkout flow anyway, so there's nothing useful to watch for it.
+    /// Drives `watch-all`'s merchant-registry refresh loop. Must accept the
+    /// same merchant statuses as `assertLinkPayable` (src/common/payable-link.ts):
+    /// a 'pending' (not yet email-verified) merchant can take checkout
+    /// payments, so it has to be watched too — only 'suspended' is excluded.
+    /// Also mirrored by reconciler-watchdog.service.ts's active-merchant count.
     /// Filters out a NULL `stellar_base_address` (a merchant who hasn't
     /// finished onboarding yet) rather than letting it reach Horizon as an
     /// empty-string account id.
     pub async fn find_active_merchants(&self) -> Result<Vec<(Uuid, String)>> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT id, stellar_base_address FROM merchants
-             WHERE status = 'active' AND stellar_base_address IS NOT NULL",
+             WHERE status IN ('pending', 'active') AND stellar_base_address IS NOT NULL",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -561,6 +671,30 @@ mod test {
         // a discount that was never granted.
         assert_eq!(resolve_effective_fee_bps(10, None, true, Some(Decimal::from(500)), Decimal::from(0)), 10);
     }
+
+    #[test]
+    fn max_connections_unset_uses_default() {
+        assert_eq!(parse_max_connections(None).unwrap(), DB_MAX_CONNECTIONS_DEFAULT);
+    }
+
+    #[test]
+    fn max_connections_parses_positive_integer_with_whitespace() {
+        assert_eq!(parse_max_connections(Some("20")).unwrap(), 20);
+        assert_eq!(parse_max_connections(Some(" 7\n")).unwrap(), 7);
+    }
+
+    #[test]
+    fn max_connections_rejects_zero() {
+        assert!(parse_max_connections(Some("0")).is_err());
+    }
+
+    #[test]
+    fn max_connections_rejects_non_numeric_and_negative() {
+        assert!(parse_max_connections(Some("")).is_err());
+        assert!(parse_max_connections(Some("five")).is_err());
+        assert!(parse_max_connections(Some("-3")).is_err());
+        assert!(parse_max_connections(Some("5.0")).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -579,7 +713,7 @@ mod db_tests {
         let store = Store::connect(&url).await.unwrap();
         let email = format!("owed-{}@example.com", Uuid::new_v4());
         let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
-        let merchant = store.upsert_merchant_by_stellar_address(address, &email, "Owed Test").await.unwrap();
+        let merchant = store.seed_merchant(address, &email, "Owed Test", false).await.unwrap().merchant().clone();
 
         let paging = format!("owed-paging-{}", Uuid::new_v4());
         let owed = Decimal::from_str("0.0100000").unwrap();
@@ -587,7 +721,7 @@ mod db_tests {
         let recorded = store
             .record_payment_if_new(
                 &merchant,
-                4242,
+                Some(4242),
                 address,
                 "GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL",
                 "XLM",
@@ -623,6 +757,60 @@ mod db_tests {
         sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
     }
 
+    // A payment with no session memo (muxed_id None) must still be recorded,
+    // held as 'no_session', with muxed_id NULL. A replay of the same op is a
+    // no-op via paging_token, the same as any other payment.
+    #[tokio::test]
+    #[ignore]
+    async fn memo_less_payment_is_recorded_held_as_no_session() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres:///konfirm_test".to_string());
+        let store = Store::connect(&url).await.unwrap();
+        let email = format!("memoless-{}@example.com", Uuid::new_v4());
+        let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
+        let merchant = store.upsert_merchant_by_stellar_address(address, &email, "Memo-less Test").await.unwrap();
+
+        let paging = format!("memoless-paging-{}", Uuid::new_v4());
+        let verdict = crate::verdict::assess(None, Decimal::ZERO, "USDC", None);
+        assert_eq!(verdict.status, "held");
+        let record = || {
+            store.record_payment_if_new(
+                &merchant,
+                None,
+                address,
+                "GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL",
+                "USDC",
+                None,
+                "5.0000000",
+                Decimal::ZERO,
+                None,
+                None,
+                &paging,
+                "memoless-tx",
+                &verdict,
+                "none",
+                None,
+                "USDC",
+                None,
+            )
+        };
+
+        let recorded = record().await.unwrap().expect("a memo-less payment is recorded, not dropped");
+        assert!(!recorded.duplicate_session);
+        assert_eq!(recorded.link_id, None);
+        assert!(record().await.unwrap().is_none(), "replaying the same op stays a no-op");
+
+        let row: (Option<i64>, String, Option<String>) =
+            sqlx::query_as("SELECT muxed_id, status, flag_reason FROM payments WHERE id = $1")
+                .bind(recorded.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (None, "held".to_string(), Some("no_session".to_string())));
+
+        sqlx::query("DELETE FROM payments WHERE merchant_id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+        sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+    }
+
     // A second, well-formed payment to the same (merchant_id, muxed_id) must
     // come back Ok — that's what lets poll_once advance its cursor past it —
     // and must be kept, flagged, rather than dropped.
@@ -633,7 +821,7 @@ mod db_tests {
         let store = Store::connect(&url).await.unwrap();
         let email = format!("dup-{}@example.com", Uuid::new_v4());
         let address = "GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB";
-        let merchant = store.upsert_merchant_by_stellar_address(address, &email, "Dup Test").await.unwrap();
+        let merchant = store.seed_merchant(address, &email, "Dup Test", false).await.unwrap().merchant().clone();
         let verdict = Verdict { status: "paid", flag_reason: None };
 
         let record = |paging: String, tx: &'static str| {
@@ -644,7 +832,7 @@ mod db_tests {
                 store
                     .record_payment_if_new(
                         &merchant,
-                        777,
+                        Some(777),
                         address,
                         "GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL",
                         "XLM",
@@ -693,5 +881,54 @@ mod db_tests {
 
         sqlx::query("DELETE FROM payments WHERE merchant_id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
         sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
+    }
+
+    // A skipped op must land in the review table with its cursor key, failure
+    // count, error, and raw Horizon payload, so an operator can inspect it.
+    #[tokio::test]
+    #[ignore]
+    async fn record_skipped_op_inserts_a_review_row() {
+        let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres:///konfirm_test".to_string());
+        let store = Store::connect(&url).await.unwrap();
+        let merchant_id = Uuid::new_v4();
+        let op = PaymentOp {
+            id: "skip-op-1".to_string(),
+            paging_token: format!("skip-paging-{}", Uuid::new_v4()),
+            op_type: "payment".to_string(),
+            transaction_hash: "skip-tx".to_string(),
+            asset_type: Some("native".to_string()),
+            asset_code: None,
+            asset_issuer: None,
+            from: None,
+            to: None,
+            amount: Some("not-a-decimal".to_string()),
+            to_muxed: None,
+            to_muxed_id: None,
+            transaction: None,
+        };
+
+        store.record_skipped_op(merchant_id, &op, 5, "horizon returned a non-decimal XLM amount").await.unwrap();
+
+        let row: (String, String, String, Option<String>, i32, String, String) = sqlx::query_as(
+            "SELECT merchant_id, cursor_key, paging_token, operation_id, failure_count, last_error, raw_operation->>'amount'
+             FROM reconciler_skipped_ops WHERE merchant_id = $1",
+        )
+        .bind(merchant_id.to_string())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, merchant_id.to_string());
+        assert_eq!(row.1, format!("cursor:{merchant_id}"));
+        assert_eq!(row.2, op.paging_token);
+        assert_eq!(row.3.as_deref(), Some("skip-op-1"));
+        assert_eq!(row.4, 5);
+        assert_eq!(row.5, "horizon returned a non-decimal XLM amount");
+        assert_eq!(row.6, "not-a-decimal");
+
+        sqlx::query("DELETE FROM reconciler_skipped_ops WHERE merchant_id = $1")
+            .bind(merchant_id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
     }
 }

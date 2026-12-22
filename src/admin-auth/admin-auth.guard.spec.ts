@@ -1,4 +1,4 @@
-import { ExecutionContext, UnauthorizedException } from '@nestjs/common';
+import { ExecutionContext, ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { pool } from '../db/pool';
 import { AdminAuthService } from './admin-auth.service';
@@ -46,8 +46,9 @@ describe('AdminGuard', () => {
     await expect(guard.canActivate(ctx({ [ADMIN_SESSION_COOKIE]: 't' }).context)).rejects.toThrow(/session expired/);
   });
 
-  it('rejects an admin whose role is not in the allowed set', async () => {
+  it('rejects an admin whose role is not in the allowed set with 403', async () => {
     reflector.getAllAndOverride.mockReturnValue(['support']);
+    await expect(guard.canActivate(ctx({ [ADMIN_SESSION_COOKIE]: 't' }).context)).rejects.toThrow(ForbiddenException);
     await expect(guard.canActivate(ctx({ [ADMIN_SESSION_COOKIE]: 't' }).context)).rejects.toThrow(/role does not permit/);
   });
 

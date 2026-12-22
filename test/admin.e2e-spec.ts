@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import * as bcrypt from 'bcryptjs';
@@ -360,8 +361,10 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
 
     it('live rate endpoint reaches real testnet Horizon and returns a positive rate', async () => {
       const res = await request(app.getHttpServer()).get('/admin/exchange-rate/live').set('Cookie', adminCookie).expect(200);
-      expect(res.body.reachable).toBe(true);
-      expect(Number(res.body.rate)).toBeGreaterThan(0);
+      expect(res.body.xlm.reachable).toBe(true);
+      expect(Number(res.body.xlm.rate)).toBeGreaterThan(0);
+      expect(res.body.eurc.reachable).toBe(true);
+      expect(Number(res.body.eurc.rate)).toBeGreaterThan(0);
     });
 
     it('recent conversions includes the XLM payment with its applied rate, not a USDC payment', async () => {
@@ -603,38 +606,72 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
     });
   });
 
-  describe('reconciler: cursor can only move backward', () => {
-    let originalCursor: string;
+  describe('reconciler: cursor can only move backward, per merchant', () => {
+    // watch-all stores one row per merchant under `cursor:<merchant_id>`; the
+    // legacy single 'cursor' row is not what the reconciler reads any more.
+    const watchedMerchantId = randomUUID();
+    const unwatchedMerchantId = randomUUID();
+    const watchedKey = `cursor:${watchedMerchantId}`;
+    const unwatchedKey = `cursor:${unwatchedMerchantId}`;
+    let legacyBefore: { value: string } | undefined;
 
     beforeAll(async () => {
-      const res = await request(app.getHttpServer()).get('/admin/reconciler/status').set('Cookie', adminCookie).expect(200);
-      originalCursor = res.body.value;
+      await pool.query(
+        `INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, '1000', NOW())
+         ON CONFLICT (key) DO UPDATE SET value = '1000', updated_at = NOW()`,
+        [watchedKey],
+      );
+      legacyBefore = (await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`)).rows[0];
     });
 
     afterAll(async () => {
-      // Restore whatever was there before this suite touched it — this is
-      // a single shared, global row, not scoped to this test's own data.
-      await pool.query(`UPDATE reconciler_state SET value = $1 WHERE key = 'cursor'`, [originalCursor]);
+      // Scoped to this test's own generated merchant ids only.
+      await pool.query(`DELETE FROM reconciler_state WHERE key = ANY($1)`, [[watchedKey, unwatchedKey]]);
+    });
+
+    it('status lists per-merchant cursors with merchant id, value and updated_at', async () => {
+      const res = await request(app.getHttpServer()).get('/admin/reconciler/status').set('Cookie', adminCookie).expect(200);
+      const row = res.body.find((r: { merchant_id: string }) => r.merchant_id === watchedMerchantId);
+      expect(row).toMatchObject({ merchant_id: watchedMerchantId, key: watchedKey, value: '1000' });
+      expect(row.updated_at).toBeDefined();
+    });
+
+    it('requires a merchant id', async () => {
+      await request(app.getHttpServer()).post('/admin/reconciler/rewind').set('Cookie', adminCookie).send({ cursor: '500' }).expect(400);
+      await request(app.getHttpServer())
+        .post('/admin/reconciler/rewind')
+        .set('Cookie', adminCookie)
+        .send({ merchant_id: 'not-a-uuid', cursor: '500' })
+        .expect(400);
     });
 
     it('rejects a non-numeric, non-"now" value outright', async () => {
       await request(app.getHttpServer())
         .post('/admin/reconciler/rewind')
         .set('Cookie', adminCookie)
-        .send({ cursor: 'not-a-real-cursor' })
+        .send({ merchant_id: watchedMerchantId, cursor: 'not-a-real-cursor' })
         .expect(400);
     });
 
-    it('accepts moving to a real position (from "now" or backward)', async () => {
-      await request(app.getHttpServer()).post('/admin/reconciler/rewind').set('Cookie', adminCookie).send({ cursor: '1000' }).expect(201);
-      await request(app.getHttpServer()).post('/admin/reconciler/rewind').set('Cookie', adminCookie).send({ cursor: '500' }).expect(201);
-    });
-
-    it('rejects jumping forward past the current position', async () => {
+    it('rewinds the named merchant\'s own row and leaves the legacy cursor row alone', async () => {
       const res = await request(app.getHttpServer())
         .post('/admin/reconciler/rewind')
         .set('Cookie', adminCookie)
-        .send({ cursor: '999999999' })
+        .send({ merchant_id: watchedMerchantId, cursor: '500' })
+        .expect(201);
+      expect(res.body).toMatchObject({ merchant_id: watchedMerchantId, key: watchedKey, previous: '1000', value: '500' });
+
+      const row = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [watchedKey]);
+      expect(row.rows[0].value).toBe('500');
+      const legacyAfter = (await pool.query(`SELECT value FROM reconciler_state WHERE key = 'cursor'`)).rows[0];
+      expect(legacyAfter).toEqual(legacyBefore);
+    });
+
+    it('rejects jumping forward past the merchant\'s current position', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/admin/reconciler/rewind')
+        .set('Cookie', adminCookie)
+        .send({ merchant_id: watchedMerchantId, cursor: '999999999' })
         .expect(400);
       expect(res.body.message).toMatch(/backward/);
     });
@@ -643,9 +680,19 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
       const res = await request(app.getHttpServer())
         .post('/admin/reconciler/rewind')
         .set('Cookie', adminCookie)
-        .send({ cursor: 'now' })
+        .send({ merchant_id: watchedMerchantId, cursor: 'now' })
         .expect(400);
       expect(res.body.message).toMatch(/skips every unprocessed payment/);
+    });
+
+    it('a merchant with no cursor row yet starts from "now" and gets its own row written', async () => {
+      await request(app.getHttpServer())
+        .post('/admin/reconciler/rewind')
+        .set('Cookie', adminCookie)
+        .send({ merchant_id: unwatchedMerchantId, cursor: '42' })
+        .expect(201);
+      const row = await pool.query(`SELECT value FROM reconciler_state WHERE key = $1`, [unwatchedKey]);
+      expect(row.rows[0].value).toBe('42');
     });
   });
 
@@ -704,6 +751,137 @@ describe('admin workflow: suspend/reactivate a merchant (e2e)', () => {
       const res = await request(app.getHttpServer()).get('/admin/withdrawal-attempts').set('Cookie', adminCookie).expect(200);
       expect(res.body.find((a: { id: string }) => a.id === recentAttemptId).last_status).toBe('pending');
       expect(getStatus).not.toHaveBeenCalledWith('e2e-recent-token', 'e2e-recent-anchor-tx-id');
+    });
+  });
+
+  describe('admin accounts: superadmin creates and deactivates admins (#249/#32)', () => {
+    const supportEmail = `admin-e2e-support-${Date.now()}@example.com`;
+    const newAdminEmail = `admin-e2e-new-${Date.now()}@example.com`;
+    const unknownId = '00000000-0000-4000-8000-000000000000';
+    let supportCookie: string;
+    let newAdminId: string;
+    let newAdminCookie: string;
+    let superadminId: string;
+
+    beforeAll(async () => {
+      const passwordHash = await bcrypt.hash('a-support-password-000', 10);
+      await pool.query("INSERT INTO admins (email, password_hash, name, role) VALUES ($1, $2, 'E2E Support', 'support')", [
+        supportEmail,
+        passwordHash,
+      ]);
+      const { rows } = await pool.query('SELECT id FROM admins WHERE email = $1', [adminEmail]);
+      superadminId = rows[0].id;
+      const login = await request(app.getHttpServer())
+        .post('/admin/auth/login')
+        .send({ email: supportEmail, password: 'a-support-password-000' })
+        .expect(200);
+      supportCookie = login.headers['set-cookie'][0].split(';')[0];
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM admins WHERE email = ANY($1::text[])', [[supportEmail, newAdminEmail]]);
+    });
+
+    it('rejects every admin-account route for a non-superadmin', async () => {
+      await request(app.getHttpServer()).get('/admin/admins').set('Cookie', supportCookie).expect(401);
+      await request(app.getHttpServer())
+        .post('/admin/admins')
+        .set('Cookie', supportCookie)
+        .send({ email: newAdminEmail, password: 'a-new-password-000', name: 'Nope', role: 'support' })
+        .expect(401);
+      await request(app.getHttpServer()).post(`/admin/admins/${unknownId}/deactivate`).set('Cookie', supportCookie).expect(401);
+    });
+
+    it('creates an admin, never returns the password hash, and audits it', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/admin/admins')
+        .set('Cookie', adminCookie)
+        .send({ email: `  ${newAdminEmail.toUpperCase()}  `, password: 'a-new-password-000', name: 'E2E New', role: 'support' })
+        .expect(201);
+      expect(res.body.id).toEqual(expect.any(String));
+      expect(res.body.email).toBe(newAdminEmail);
+      expect(res.body.role).toBe('support');
+      expect(res.body).not.toHaveProperty('password_hash');
+      newAdminId = res.body.id;
+
+      const audit = await pool.query(
+        "SELECT 1 FROM admin_actions WHERE action = 'admin.create' AND target_id = $1 AND admin_id = $2",
+        [newAdminId, superadminId],
+      );
+      expect(audit.rowCount).toBe(1);
+    });
+
+    it('rejects a duplicate email with 409 and a weak password with 400', async () => {
+      await request(app.getHttpServer())
+        .post('/admin/admins')
+        .set('Cookie', adminCookie)
+        .send({ email: newAdminEmail, password: 'a-new-password-000', name: 'Dup', role: 'support' })
+        .expect(409);
+      await request(app.getHttpServer())
+        .post('/admin/admins')
+        .set('Cookie', adminCookie)
+        .send({ email: 'weak-password@example.com', password: 'short', name: 'Weak', role: 'support' })
+        .expect(400);
+    });
+
+    it('lists admins without exposing password hashes', async () => {
+      const res = await request(app.getHttpServer()).get('/admin/admins?limit=50').set('Cookie', adminCookie).expect(200);
+      const created = res.body.find((a: { id: string }) => a.id === newAdminId);
+      expect(created).toBeDefined();
+      expect(res.body.every((a: Record<string, unknown>) => !('password_hash' in a))).toBe(true);
+    });
+
+    it('lets the new admin log in and use an admin route', async () => {
+      const login = await request(app.getHttpServer())
+        .post('/admin/auth/login')
+        .send({ email: newAdminEmail, password: 'a-new-password-000' })
+        .expect(200);
+      newAdminCookie = login.headers['set-cookie'][0].split(';')[0];
+      await request(app.getHttpServer()).get('/admin/activity').set('Cookie', newAdminCookie).expect(200);
+    });
+
+    it('rejects self-deactivation with 400', async () => {
+      const res = await request(app.getHttpServer())
+        .post(`/admin/admins/${superadminId}/deactivate`)
+        .set('Cookie', adminCookie)
+        .expect(400);
+      expect(res.body.message).toMatch(/your own admin account/);
+      const row = await pool.query('SELECT status FROM admins WHERE id = $1', [superadminId]);
+      expect(row.rows[0].status).toBe('active');
+    });
+
+    it('rejects a malformed or unknown admin id', async () => {
+      await request(app.getHttpServer()).post('/admin/admins/not-a-uuid/deactivate').set('Cookie', adminCookie).expect(400);
+      await request(app.getHttpServer()).post(`/admin/admins/${unknownId}/deactivate`).set('Cookie', adminCookie).expect(404);
+    });
+
+    it('deactivating an admin instantly revokes their existing session cookie', async () => {
+      await request(app.getHttpServer()).get('/admin/activity').set('Cookie', newAdminCookie).expect(200);
+
+      const res = await request(app.getHttpServer())
+        .post(`/admin/admins/${newAdminId}/deactivate`)
+        .set('Cookie', adminCookie)
+        .expect(200);
+      expect(res.body.status).toBe('deactivated');
+
+      await request(app.getHttpServer()).get('/admin/activity').set('Cookie', newAdminCookie).expect(401);
+    });
+
+    it('deactivated admins cannot log back in', async () => {
+      await request(app.getHttpServer())
+        .post('/admin/auth/login')
+        .send({ email: newAdminEmail, password: 'a-new-password-000' })
+        .expect(401);
+    });
+
+    it('audits the deactivation and rejects deactivating twice with 409', async () => {
+      const audit = await pool.query(
+        "SELECT 1 FROM admin_actions WHERE action = 'admin.deactivate' AND target_id = $1 AND admin_id = $2",
+        [newAdminId, superadminId],
+      );
+      expect(audit.rowCount).toBe(1);
+
+      await request(app.getHttpServer()).post(`/admin/admins/${newAdminId}/deactivate`).set('Cookie', adminCookie).expect(409);
     });
   });
 });
