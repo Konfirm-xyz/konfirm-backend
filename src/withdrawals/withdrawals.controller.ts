@@ -1,5 +1,5 @@
-import { BadRequestException, Body, Controller, Get, Logger, Post, Query, Req, UseGuards } from '@nestjs/common';
-import { ApiBody, ApiCookieAuth, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { BadRequestException, Body, Controller, Get, Headers, Logger, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { ApiBody, ApiCookieAuth, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
@@ -110,12 +110,17 @@ export class WithdrawalsController {
       'Polls the anchor for the current status of a withdrawal transaction. ' +
       'Rate-limited to 60 req/min (the checkout page polls every 3 s).',
   })
-  @ApiQuery({ name: 'token', required: true, description: 'Anchor JWT from /withdrawals/token', type: 'string' })
+  @ApiHeader({ name: 'X-Anchor-Token', required: true, description: 'Anchor JWT from /withdrawals/token' })
   @ApiQuery({ name: 'id', required: true, description: 'Anchor transaction ID from /withdrawals/start', type: 'string' })
   @ApiResponse({ status: 200, description: 'Anchor transaction status object.' })
   @ApiResponse({ status: 400, description: 'Missing token or id parameters.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
-  status(@Query('token') token: string, @Query('id') id: string) {
+  status(
+    @Headers('x-anchor-token') headerToken: string | undefined,
+    @Query('token') queryToken: string | undefined,
+    @Query('id') id: string,
+  ) {
+    const token = headerToken || queryToken;
     if (!token || !id) throw new BadRequestException('token and id are both required');
     return this.withdrawals.getStatus(token, id);
   }
@@ -131,6 +136,7 @@ export class WithdrawalsController {
   @ApiResponse({ status: 200, description: 'Unsigned XDR payment transaction.' })
   @ApiResponse({ status: 400, description: 'Anchor not yet ready or invalid parameters.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 409, description: 'Cash-out is not in pending_user_transfer_start status.' })
   async preparePayment(
     @Body(new ZodValidationPipe(prepareSchema)) body: z.infer<typeof prepareSchema>,
     @Req() req: AuthedRequest,

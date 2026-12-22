@@ -2,7 +2,7 @@ import type { Breadcrumb, ErrorEvent } from '@sentry/node';
 import { scrubBreadcrumb, scrubEvent } from './sentry';
 
 function event(overrides: Partial<ErrorEvent> = {}): ErrorEvent {
-  return { event_id: 'test', type: 'event', ...overrides } as ErrorEvent;
+  return { event_id: 'test', type: undefined, ...overrides } as ErrorEvent;
 }
 
 describe('scrubEvent', () => {
@@ -56,6 +56,22 @@ describe('scrubEvent', () => {
     expect(result.contexts).toBeUndefined();
   });
 
+  it('strips event.request.query_string and redacts token in event.request.url', () => {
+    const result = scrubEvent(
+      event({
+        request: {
+          url: 'https://api.konfirm.xyz/withdrawals/status?token=secret-jwt&id=tx-1',
+          query_string: 'token=secret-jwt&id=tx-1',
+          headers: { 'x-anchor-token': 'secret-jwt', 'content-type': 'application/json' },
+        },
+      }),
+    );
+
+    expect(result.request?.query_string).toBeUndefined();
+    expect(result.request?.url).toBe('https://api.konfirm.xyz/withdrawals/status?token=[redacted]&id=tx-1');
+    expect(result.request?.url).not.toContain('secret-jwt');
+    expect(result.request?.headers?.['x-anchor-token']).toBe('[redacted]');
+    expect(result.request?.headers?.['content-type']).toBe('application/json');
   it('strips the query string from request.url and redacts query values', () => {
     const result = scrubEvent(
       event({

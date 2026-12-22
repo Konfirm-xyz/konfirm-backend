@@ -1,4 +1,4 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, ConflictException, Injectable } from '@nestjs/common';
 import { BASE_FEE, Memo, Operation, StrKey, TransactionBuilder, Horizon } from '@stellar/stellar-sdk';
 import { resolveAsset } from '../common/asset';
 import { withRetry } from '../common/retry';
@@ -121,7 +121,13 @@ export class WithdrawalsService {
   // merchant's own wallet to sign. No new custody model here either.
   async prepareWithdrawalTx(account: string, currency: string, txn: WithdrawTransaction | undefined) {
     // `txn` is undefined when the anchor's 200 response has no `transaction` field.
-    if (!txn?.withdraw_anchor_account || !txn.withdraw_memo || !txn.withdraw_memo_type || !txn.amount_in) {
+    if (!txn) {
+      throw new BadRequestException('the cash-out partner has not confirmed transfer details yet');
+    }
+    if (txn.status !== 'pending_user_transfer_start') {
+      throw new ConflictException(`this cash-out is not waiting for your payment (status: ${txn.status})`);
+    }
+    if (!txn.withdraw_anchor_account || !txn.withdraw_memo || !txn.withdraw_memo_type || !txn.amount_in) {
       throw new BadRequestException('the cash-out partner has not confirmed transfer details yet');
     }
     const asset = resolveAsset(currency);

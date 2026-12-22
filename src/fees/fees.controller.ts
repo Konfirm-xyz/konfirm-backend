@@ -6,6 +6,7 @@ import { AuthedRequest, AuthGuard } from '../auth/auth.guard';
 import { ZodValidationPipe } from '../zod-validation.pipe';
 import { FeesService } from './fees.service';
 import { zodBody } from '../common/zod-to-openapi';
+import { isUuid } from '../common/numeric-validation';
 
 const submitSchema = z.object({
   signed_xdr: z.string().min(20).max(20_000),
@@ -101,7 +102,7 @@ export class FeesController {
     @Param('id') id: string,
     @Body(new ZodValidationPipe(submitSchema)) body: z.infer<typeof submitSchema>,
   ) {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('invalid settlement id');
+    if (!isUuid(id)) throw new BadRequestException('invalid settlement id');
     return this.fees.submitSigned(req.merchant.id, id, body.signed_xdr);
   }
 
@@ -119,7 +120,7 @@ export class FeesController {
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   @ApiResponse({ status: 404, description: 'Settlement not found or not owned by this merchant.' })
   dispute(@Req() req: AuthedRequest, @Param('id') id: string) {
-    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new BadRequestException('invalid settlement id');
+    if (!isUuid(id)) throw new BadRequestException('invalid settlement id');
     return this.fees.disputeSettlement(req.merchant.id, id);
   }
 }

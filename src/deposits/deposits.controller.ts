@@ -1,5 +1,5 @@
-import { BadRequestException, Body, Controller, Get, Post, Query, UseGuards } from '@nestjs/common';
-import { ApiBody, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
+import { BadRequestException, Body, Controller, Get, Headers, Post, Query, UseGuards } from '@nestjs/common';
+import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
@@ -89,12 +89,17 @@ export class DepositsController {
     summary: 'Poll anchor deposit transaction status',
     description: 'Polls the anchor for current deposit transaction status. Rate-limited to 60 req/min. Testnet-only.',
   })
-  @ApiQuery({ name: 'token', required: true, description: 'Anchor JWT from /deposits/token', type: 'string' })
+  @ApiHeader({ name: 'X-Anchor-Token', required: true, description: 'Anchor JWT from /deposits/token' })
   @ApiQuery({ name: 'id', required: true, description: 'Anchor transaction ID from /deposits/start', type: 'string' })
   @ApiResponse({ status: 200, description: 'Anchor transaction status object.' })
   @ApiResponse({ status: 400, description: 'Missing token or id.' })
   @ApiResponse({ status: 404, description: 'Faucet not enabled.' })
-  status(@Query('token') token: string, @Query('id') id: string) {
+  status(
+    @Headers('x-anchor-token') headerToken: string | undefined,
+    @Query('token') queryToken: string | undefined,
+    @Query('id') id: string,
+  ) {
+    const token = headerToken || queryToken;
     if (!token || !id) throw new BadRequestException('token and id are both required');
     return this.deposits.getStatus(token, id);
   }
