@@ -141,9 +141,12 @@ describe('FacilitatorSpendGuardService', () => {
   });
 
   it('runs every pooled session in UTC, so the daily window is UTC midnight', async () => {
-    // Postgres names this column "TimeZone" (confirmed against a real
-    // `SHOW timezone` response, not assumed) — `pg` returns field names
-    // exactly as the server sends them, uppercase and all.
+    // Postgres's SHOW command returns the GUC's canonical display name as
+    // the result column, which for the `timezone` setting is `TimeZone`
+    // (verified against the real driver output, not assumed) -- not a
+    // lowercase `timezone`. This was a stale field-name expectation in the
+    // test itself, not a timezone-environment-dependent assertion: the pool
+    // (src/db/pool.ts) already pins every session via `-c timezone=UTC`.
     const { rows } = await pool.query<{ TimeZone: string }>('SHOW timezone');
     expect(rows[0].TimeZone).toBe('UTC');
   });

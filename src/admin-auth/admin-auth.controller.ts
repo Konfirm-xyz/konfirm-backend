@@ -12,12 +12,12 @@ import { zodBody } from '../common/zod-to-openapi';
 const AUTH_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
 
 const loginSchema = z.object({
-  email: z.string().email(),
+  email: z.string().trim().toLowerCase().email(),
   password: z.string().min(1),
 });
 
 // Same bcrypt 72-byte cap as auth.controller.ts's passwordSchema.
-const passwordSchema = z
+export const passwordSchema = z
   .string()
   .min(8, 'password must be at least 8 characters')
   .refine((p) => Buffer.byteLength(p, 'utf8') <= 72, 'password must be 72 bytes or fewer');

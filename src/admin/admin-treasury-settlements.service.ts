@@ -34,6 +34,15 @@ export interface BuiltTx {
   tx_hash: string;
 }
 
+// Returned by submitSigned() when the transaction confirmed on-chain but
+// the mirror row could not be re-read from chain (transient RPC failure).
+// The action succeeded; only the local mirror is stale.
+export interface SubmittedSettlement {
+  onchain_settlement_id: string;
+  tx_hash: string;
+  mirror_sync_pending: true;
+}
+
 type BuildKind = 'propose' | 'approve' | 'execute';
 
 // Mirrors fees.service.ts's SETTLEMENT_TTL_SECONDS -- long enough for an
@@ -70,7 +79,9 @@ export class AdminTreasurySettlementsService {
       .build();
     const sim = await server.simulateTransaction(tx);
     if (!rpc.Api.isSimulationSuccess(sim) || !sim.result) {
-      throw new Error(`get_settlement simulation failed for settlement ${onchainSettlementId} (likely NotFound)`);
+      const detail = rpc.Api.isSimulationError(sim) ? sim.error : 'no result';
+      if (/NotFound/i.test(detail)) throw new NotFoundException('settlement not found on-chain');
+      throw new BadRequestException(`get_settlement simulation failed for settlement ${onchainSettlementId}: ${detail}`);
     }
     const settlement = scValToNative(sim.result.retval) as {
       merchant: string;
@@ -226,7 +237,10 @@ export class AdminTreasurySettlementsService {
   // signer's own treasury call instead of a merchant's fee payment.
   // Always re-syncs the mirror row from chain afterward (registerOrResync),
   // never from anything the client claims.
-  async submitSigned(signedXdr: string, buildToken: string): Promise<SettlementRow & { tx_hash: string }> {
+  async submitSigned(
+    signedXdr: string,
+    buildToken: string,
+  ): Promise<(SettlementRow & { tx_hash: string }) | SubmittedSettlement> {
     const { rows } = await pool.query(
       `SELECT id, kind, onchain_settlement_id, tx_hash, status, expires_at
        FROM treasury_settlement_builds WHERE id = $1`,
@@ -252,8 +266,24 @@ export class AdminTreasurySettlementsService {
       throw new BadRequestException('the signed transaction is not the one Konfirm built for this request');
     }
 
+    // Atomically claim the build (#453) so only one concurrent submit of the
+    // same build token ever reaches sendTransaction.
+    const { rows: claimed } = await pool.query(
+      `UPDATE treasury_settlement_builds SET status = 'submitting'
+       WHERE id = $1 AND status = 'pending' AND expires_at > NOW()
+       RETURNING id`,
+      [buildToken],
+    );
+    if (claimed.length === 0) throw new ConflictException('this build is already being submitted or is no longer pending');
+
     const server = new rpc.Server(RPC_URL);
-    const sendResult = await server.sendTransaction(tx);
+    let sendResult: Awaited<ReturnType<rpc.Server['sendTransaction']>>;
+    try {
+      sendResult = await server.sendTransaction(tx);
+    } catch (err) {
+      await this.markBuildFailed(buildToken, 'send:error');
+      throw err;
+    }
     if (sendResult.status !== 'PENDING') {
       await this.markBuildFailed(buildToken, `send:${sendResult.status}`);
       throw new BadRequestException({ message: 'the network rejected the transaction', status: sendResult.status });
@@ -268,19 +298,32 @@ export class AdminTreasurySettlementsService {
       });
     }
 
-    await pool.query(`UPDATE treasury_settlement_builds SET status = 'submitted', submitted_at = NOW() WHERE id = $1`, [buildToken]);
+    await pool.query(`UPDATE treasury_settlement_builds SET status = 'submitted', submitted_at = NOW() WHERE id = $1 AND status = 'submitting'`, [buildToken]);
 
     // propose_settlement assigns its own id, only known from the confirmed
     // return value; approve/execute already knew theirs at build time.
     const onchainSettlementId =
       build.onchain_settlement_id !== null ? BigInt(build.onchain_settlement_id) : (confirmed.returnValue as bigint);
-    const row = await this.registerOrResync(onchainSettlementId);
-    return { ...row, tx_hash: build.tx_hash };
+    // The transaction is already confirmed on-chain at this point, so a
+    // transient read failure while mirroring it must not surface as a
+    // failed treasury action -- the admin would retry a call that already
+    // landed. Report success with mirror_sync_pending so the UI knows to
+    // re-sync (registerOrResync) rather than re-submit.
+    try {
+      const row = await this.registerOrResync(onchainSettlementId);
+      return { ...row, tx_hash: build.tx_hash };
+    } catch {
+      return {
+        onchain_settlement_id: onchainSettlementId.toString(),
+        tx_hash: build.tx_hash,
+        mirror_sync_pending: true,
+      };
+    }
   }
 
   private async markBuildFailed(buildToken: string, detail: string): Promise<void> {
     await pool.query(
-      `UPDATE treasury_settlement_builds SET status = 'failed', submission_error = $2 WHERE id = $1 AND status = 'pending'`,
+      `UPDATE treasury_settlement_builds SET status = 'failed', submission_error = $2 WHERE id = $1 AND status = 'submitting'`,
       [buildToken, detail],
     );
   }

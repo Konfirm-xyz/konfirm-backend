@@ -1,5 +1,7 @@
+import { TERMINAL_WITHDRAWAL_STATUSES } from '../common/withdrawal-statuses';
 import { Injectable, Logger } from '@nestjs/common';
 import { pool } from '../db/pool';
+import { safeSource } from './admin-notifications-safe-source';
 
 export type AdminNotificationSeverity = 'critical' | 'warning' | 'info';
 
@@ -31,12 +33,12 @@ export class AdminNotificationsService {
   async list(): Promise<AdminNotification[]> {
     const [settlementFailures, disputedPayments, stuckWithdrawals, blockedAddresses, staleAttestations, facilitatorHalt] =
       await Promise.all([
-        this.settlementFailures(),
-        this.disputedPayments(),
-        this.stuckWithdrawals(),
-        this.blockedAddresses(),
-        this.staleAttestations(),
-        this.facilitatorHalt(),
+        safeSource(this.logger, 'settlementFailures', () => this.settlementFailures()),
+        safeSource(this.logger, 'disputedPayments', () => this.disputedPayments()),
+        safeSource(this.logger, 'stuckWithdrawals', () => this.stuckWithdrawals()),
+        safeSource(this.logger, 'blockedAddresses', () => this.blockedAddresses()),
+        safeSource(this.logger, 'staleAttestations', () => this.staleAttestations()),
+        safeSource(this.logger, 'facilitatorHalt', () => this.facilitatorHalt()),
       ]);
 
     return [
@@ -71,15 +73,20 @@ export class AdminNotificationsService {
   }
 
   private async settlementFailures(): Promise<AdminNotification[]> {
-    const { rows } = await pool.query<{ id: string; error: string | null; created_at: string }>(
-      `SELECT id, error, created_at FROM x402_settlements WHERE status = 'failed' ORDER BY created_at DESC LIMIT 50`,
+    const { rows } = await pool.query<{
+      id: string;
+      payer_address: string;
+      amount: string;
+      created_at: string;
+    }>(
+      `SELECT id, payer_address, amount, created_at FROM x402_settlements WHERE status = 'failed' ORDER BY created_at DESC LIMIT 50`,
     );
     return rows.map((r) => ({
       id: `x402-settlement-failure-${r.id}`,
       type: 'x402_settlement_failure' as const,
       severity: 'critical' as const,
       title: 'x402 settlement failed',
-      detail: r.error ?? 'settlement failed',
+      detail: `Settlement ${r.id} for ${r.amount} from ${r.payer_address} failed`,
       link: '/admin/settlements',
       created_at: r.created_at,
     }));
@@ -102,7 +109,8 @@ export class AdminNotificationsService {
 
   private async stuckWithdrawals(): Promise<AdminNotification[]> {
     const { rows } = await pool.query<{ id: string; created_at: string }>(
-      `SELECT id, created_at FROM withdrawals WHERE status = 'pending' AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at DESC LIMIT 50`,
+      `SELECT id, created_at FROM withdrawal_attempts WHERE (last_status IS NULL OR last_status <> ALL($1::text[])) AND created_at < NOW() - INTERVAL '30 minutes' ORDER BY created_at DESC LIMIT 50`,
+      [TERMINAL_WITHDRAWAL_STATUSES],
     );
     return rows.map((r) => ({
       id: `stuck-withdrawal-${r.id}`,
@@ -117,7 +125,7 @@ export class AdminNotificationsService {
 
   private async blockedAddresses(): Promise<AdminNotification[]> {
     const { rows } = await pool.query<{ address: string; created_at: string }>(
-      `SELECT address, created_at FROM blocked_addresses ORDER BY created_at DESC LIMIT 50`,
+      `SELECT stellar_address AS address, created_at FROM blocked_addresses ORDER BY created_at DESC LIMIT 50`,
     );
     return rows.map((r) => ({
       id: `blocked-address-${r.address}`,
@@ -131,17 +139,17 @@ export class AdminNotificationsService {
   }
 
   private async staleAttestations(): Promise<AdminNotification[]> {
-    const { rows } = await pool.query<{ id: string; updated_at: string }>(
-      `SELECT id, updated_at FROM attestations WHERE updated_at < NOW() - INTERVAL '24 hours' ORDER BY updated_at DESC LIMIT 50`,
+    const { rows } = await pool.query<{ id: string; created_at: string }>(
+      `SELECT id, created_at FROM payments WHERE status = 'paid' AND attested_at IS NULL AND created_at < NOW() - INTERVAL '24 hours' ORDER BY created_at DESC LIMIT 50`,
     );
     return rows.map((r) => ({
       id: `stale-attestation-${r.id}`,
       type: 'stale_attestation' as const,
       severity: 'warning' as const,
-      title: 'Attestation stale',
-      detail: `Attestation ${r.id} has not been refreshed in over 24 hours`,
-      link: '/admin/attestations',
-      created_at: r.updated_at,
+      title: 'Attestation overdue',
+      detail: `Payment ${r.id} has been paid for over 24 hours without on-chain attestation`,
+      link: '/admin/payments',
+      created_at: r.created_at,
     }));
   }
 }

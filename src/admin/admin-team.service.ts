@@ -1,6 +1,12 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 
+export interface RemovedTeamMember {
+  id: string;
+  email: string;
+  role: string;
+}
+
 @Injectable()
 export class AdminTeamService {
   // Returns all team members for a given merchant, along with a count of
@@ -25,7 +31,7 @@ export class AdminTeamService {
     const { rows: pendingInvites } = await pool.query(
       `SELECT id, email, role, expires_at, created_at
        FROM member_invites
-       WHERE merchant_id = $1 AND accepted_at IS NULL AND expires_at > NOW()
+       WHERE merchant_id = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
        ORDER BY created_at DESC`,
       [merchantId],
     );
@@ -33,15 +39,30 @@ export class AdminTeamService {
     return { members, pendingInvites };
   }
 
+  // Admin-level invite revocation: no owner-role check, so an operator can
+  // cancel an invite on a compromised account. Only open invites match.
+  async revokeInvite(merchantId: string, inviteId: string): Promise<void> {
+    const { rows } = await pool.query(
+      `UPDATE member_invites SET revoked_at = NOW()
+       WHERE id = $1 AND merchant_id = $2 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > NOW()
+       RETURNING id`,
+      [inviteId, merchantId],
+    );
+    if (rows.length === 0) throw new NotFoundException('invite not found');
+  }
+
   // Admin-level member removal: no role check, no last-owner guard —
   // an admin must be able to remove any member in a compromised account.
   // This is deliberately separate from the merchant-facing remove endpoint
   // (TeamService.removeMember) which enforces owner-only and last-owner guards.
-  async removeMember(merchantId: string, memberId: string): Promise<void> {
+  // Returns the removed member's id, email and role so the caller can keep
+  // them in the audit trail after the row is gone.
+  async removeMember(merchantId: string, memberId: string): Promise<RemovedTeamMember> {
     const { rows } = await pool.query(
-      'DELETE FROM merchant_members WHERE id = $1 AND merchant_id = $2 RETURNING id',
+      'DELETE FROM merchant_members WHERE id = $1 AND merchant_id = $2 RETURNING id, email, role',
       [memberId, merchantId],
     );
     if (rows.length === 0) throw new NotFoundException('member not found');
+    return rows[0] as RemovedTeamMember;
   }
 }

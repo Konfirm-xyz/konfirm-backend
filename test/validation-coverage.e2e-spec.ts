@@ -184,30 +184,47 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
 
       // Instead, create a payment directly in the database for this test
       const result = await pool.query(
-        `INSERT INTO links (merchant_id, amount_usdc, currency, description) 
+        `INSERT INTO links (merchant_id, amount_usdc, currency, description)
          VALUES ((SELECT id FROM merchants WHERE email = $1), '5.00', 'XLM', 'test link')
          RETURNING id`,
         [merchantEmail],
       );
       const linkId = result.rows[0]?.id;
+      expect(linkId).toBeDefined();
 
       if (linkId) {
+        // Real payments table schema (db/migrations/003_payments.up.sql) has
+        // no `currency` or `payer` column, and its status CHECK constraint
+        // doesn't allow 'pending' -- there is no INSERT path for a pending
+        // row; the reconciler is the only writer, after Horizon has already
+        // confirmed the transfer (see docs/ARCHITECTURE.md). This was a
+        // stale fixture written against a schema that never matched
+        // reality. Columns and a starting status ('paid', the table's own
+        // default) now match test/payment-visibility.e2e-spec.ts's
+        // already-correct direct-insert pattern for the same table.
+        const stamp = Date.now();
         const paymentResult = await pool.query(
-          `INSERT INTO payments (link_id, merchant_id, amount_usdc, currency, status, payer)
-           VALUES ($1, (SELECT id FROM merchants WHERE email = $2), '5.00', 'XLM', 'pending', 'GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL')
+          `INSERT INTO payments (link_id, merchant_id, muxed_id, muxed_address, payer_address,
+              asset_code, amount_usdc, fee_usdc, net_usdc, channel, status, paging_token, tx_hash, ledger_sequence)
+           SELECT $1, id, $2::bigint, $3, $4, 'USDC', 5, 0, 5, 'hosted_checkout', 'paid', $5, $6, 1
+           FROM merchants WHERE email = $7
            RETURNING id`,
-          [linkId, merchantEmail],
+          [
+            linkId,
+            stamp,
+            `vcov-muxed-${stamp}`,
+            'GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL',
+            `vcov-paging-${stamp}`,
+            `vcov-tx-${stamp}`,
+            merchantEmail,
+          ],
         );
         paymentId = paymentResult.rows[0]?.id;
       }
     });
 
     it('rejects an invalid status value for setPaymentStatus', async () => {
-      if (!paymentId) {
-        // Skip if payment creation failed
-        expect(true).toBe(true);
-        return;
-      }
+      expect(paymentId).toBeDefined(); // Setup must succeed; fix beforeEach if this fails
 
       const res = await request(app.getHttpServer())
         .patch(`/admin/payments/${paymentId}/status`)
@@ -219,10 +236,7 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
     });
 
     it('accepts valid status values: paid, held, disputed', async () => {
-      if (!paymentId) {
-        expect(true).toBe(true);
-        return;
-      }
+      expect(paymentId).toBeDefined(); // Setup must succeed; fix beforeEach if this fails
 
       const statuses = ['paid', 'held', 'disputed'];
       for (const status of statuses) {
@@ -296,6 +310,52 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
     });
   });
 
+  describe('links: create schema validation', () => {
+    let merchantCookie: string;
+    const linkMerchantEmail = `merchant-link-val-${Date.now()}@example.com`;
+
+    beforeAll(async () => {
+      const http = app.getHttpServer();
+      const res = await request(http)
+        .post('/auth/signup')
+        .send({
+          email: linkMerchantEmail,
+          password: 'correct horse battery',
+          name: 'Link Validation Merchant',
+          stellar_base_address: 'GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL',
+        })
+        .expect(201);
+      merchantCookie = res.headers['set-cookie'][0].split(';')[0];
+    });
+
+    afterAll(async () => {
+      await pool.query('DELETE FROM link_sessions WHERE merchant_id IN (SELECT id FROM merchants WHERE email = $1)', [linkMerchantEmail]);
+      await pool.query('DELETE FROM payments WHERE merchant_id IN (SELECT id FROM merchants WHERE email = $1)', [linkMerchantEmail]);
+      await pool.query('DELETE FROM links WHERE merchant_id IN (SELECT id FROM merchants WHERE email = $1)', [linkMerchantEmail]);
+      await pool.query('DELETE FROM merchants WHERE email = $1', [linkMerchantEmail]);
+    });
+
+    it('rejects max_uses above INT range', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', max_uses: 3000000000 })
+        .expect(400);
+
+      expect(res.body.message).toBeDefined();
+    });
+
+    it('rejects a past expires_at', async () => {
+      const res = await request(app.getHttpServer())
+        .post('/links')
+        .set('Cookie', merchantCookie)
+        .send({ amount_usdc: '1', expires_at: '2000-01-01T00:00:00Z' })
+        .expect(400);
+
+      expect(res.body.message).toBeDefined();
+    });
+  });
+
   describe('rate limits: all documented tiers', () => {
     // The 10/min tier for /auth/signup and /auth/login
     it('enforces 10/min rate limit on /auth/signup', async () => {
@@ -346,10 +406,7 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
 
   describe('payment status response includes payer-facing status', () => {
     it('includes status information in payment responses', async () => {
-      if (!paymentId) {
-        expect(true).toBe(true);
-        return;
-      }
+      expect(paymentId).toBeDefined(); // Setup must succeed; fix beforeEach if this fails
 
       const res = await request(app.getHttpServer())
         .patch(`/admin/payments/${paymentId}/status`)
@@ -360,6 +417,34 @@ describe('validation coverage: signup address, admin enums, pagination, rate lim
       // The response should contain payment information
       expect(res.body).toBeDefined();
       expect(res.body.id).toBe(paymentId);
+    });
+  });
+
+  describe('fees: settlement :id UUID validation', () => {
+    const thirtySixDashes = '-'.repeat(36);
+    let merchantCookie: string;
+
+    beforeAll(async () => {
+      const loginRes = await request(app.getHttpServer())
+        .post('/auth/login')
+        .send({ email: merchantEmail, password: 'merchant-password-123' })
+        .expect(200);
+      merchantCookie = loginRes.headers['set-cookie'][0].split(';')[0];
+    });
+
+    it('rejects 36-dash non-UUID on POST /fees/settlements/:id/submit with 400', async () => {
+      await request(app.getHttpServer())
+        .post(`/fees/settlements/${thirtySixDashes}/submit`)
+        .set('Cookie', merchantCookie)
+        .send({ signed_xdr: 'A'.repeat(25) })
+        .expect(400);
+    });
+
+    it('rejects 36-dash non-UUID on POST /fees/settlements/:id/dispute with 400', async () => {
+      await request(app.getHttpServer())
+        .post(`/fees/settlements/${thirtySixDashes}/dispute`)
+        .set('Cookie', merchantCookie)
+        .expect(400);
     });
   });
 });

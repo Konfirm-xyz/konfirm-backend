@@ -25,16 +25,66 @@ Cashing out to a bank account is a real SEP-10 (auth) + SEP-24 (interactive with
 ## Prerequisites
 
 - Node.js 22+
-- PostgreSQL 15+, running locally
+- PostgreSQL 15+, running locally — or Docker, see [Containerized Postgres](#containerized-postgres) below
 - Rust (stable) — only needed to run the reconciler
 - The [`stellar` CLI](https://developers.stellar.org/docs/tools/cli/install-cli), on `PATH`, with a `deployer` identity configured (`stellar keys add deployer --secret-key ...`) — needed by the reconciler's on-chain compliance check (`compliance.rs`, still CLI-shelled) and, locally only, as a convenience fallback if `STELLAR_DEPLOYER_SECRET_KEY` is unset (`x402.service.ts` resolves the facilitator's signing key via `stellar keys secret deployer` in that case). The API's own compliance checks (`payments.service.ts`, `x402.service.ts`) call the compliance contract directly over Soroban RPC — no CLI involved — see [Compliance](#compliance) below.
 - [Freighter](https://www.freighter.app/) browser extension, set to Testnet, for exercising checkout yourself
+
+## Repository settings
+
+`.github/settings.yml` declares `has_wiki: false` (#119) and
+`delete_branch_on_merge: true` (#120), but it is only applied when the
+[Settings App](https://github.com/apps/settings) is installed on this repo.
+It is **not** currently applied — the live repo still has the wiki enabled and
+does not delete merged branches. An org admin must install the app or run the
+`gh api -X PATCH` command documented at the top of that file, then verify with
+`gh api repos/Konfirm-xyz/konfirm-backend --jq '{has_wiki, delete_branch_on_merge}'`.
 
 ## Setup
 
 ```bash
 npm install
 ```
+
+### Database Setup
+
+#### Option A: Docker Compose (Recommended)
+
+Start a containerized PostgreSQL 15 instance with persistent volume storage:
+
+```bash
+docker compose up -d
+```
+
+This brings up PostgreSQL on port `5432` with user `postgres`, password `postgres`, and initializes both `konfirm_dev` and `konfirm_test` databases.
+
+Point your environment variables in `.env`:
+```bash
+DATABASE_URL=postgres://postgres:postgres@localhost:5432/konfirm_dev
+TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/konfirm_test
+```
+
+Run pending database migrations:
+```bash
+npm run migrate:up
+```
+
+To stop the container:
+```bash
+docker compose down
+```
+
+#### Option B: Native PostgreSQL
+
+If running PostgreSQL natively without Docker, ensure PostgreSQL 15+ is active and create the databases:
+
+```bash
+createdb konfirm_dev
+createdb konfirm_test
+DATABASE_URL=postgres:///konfirm_dev npm run migrate:up
+```
+
+### Application Configuration
 
 Generate a real secret and create `.env`:
 
@@ -65,6 +115,23 @@ createdb konfirm_dev
 npm run migrate:up
 ```
 
+### Containerized Postgres
+
+Instead of installing Postgres natively, bring one up with Docker:
+
+```bash
+docker compose up -d
+```
+
+That starts `postgres:15-alpine` on `localhost:5432` with a persistent volume, a healthcheck, and an init script (`scripts/init-db.sql`) that creates both `konfirm_dev` and `konfirm_test`. Point `.env` at it and migrate:
+
+```bash
+DATABASE_URL=postgres://konfirm:konfirm@localhost:5432/konfirm_dev
+npm run migrate:up
+```
+
+The test database is reachable at `postgres://konfirm:konfirm@localhost:5432/konfirm_test`. Stop the container with `docker compose down` (add `-v` to also drop the data volume).
+
 Run the API:
 
 ```bash
@@ -83,7 +150,7 @@ DATABASE_URL=postgres://you@localhost:5432/konfirm_dev \
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `seed-merchant` | `seed-merchant <stellar_address> <email> [name]` | Create/update a merchant row directly (bypasses signup — useful for scripted setup) |
+| `seed-merchant` | `seed-merchant <stellar_address> <email> [name] [--force]` | Create a merchant row directly (bypasses signup — useful for scripted setup). Exits with an error if a merchant with that email already exists. `--force` overwrites that merchant's payout address (logged at `warn` with the old and new address). Refuses to run when `NODE_ENV` or `RECONCILER_ENV` is `production` unless `--force` is passed. |
 | `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to this address and record confirmed ones |
 | `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the Horizon paging cursor — a deliberate recovery/replay escape hatch, not a routine command |
 
@@ -134,7 +201,7 @@ Admin visibility: `GET /admin/merchants/:id/team` (members + pending invites), `
 |---|---|---|---|
 | `GET` | `/payments/prepare-tx` | `linkId, muxed_id, payer` | Builds an unsigned Freighter transaction; runs compliance screening first; bundles a `ChangeTrust` op automatically if the payer has no USDC trustline yet |
 | `GET` | `/payments/pay-uri` | `linkId, muxed_id` | Returns a `web+stellar:pay` SEP-7 URI for QR/mobile-wallet checkout — no payer address needed or knowable at this point |
-| `GET` | `/payments/mine` 🔒 | — | The logged-in merchant's payments, newest first, with `status` and `flag_reason` (held payments are listed, but only `paid` counts toward totals) |
+| `GET` | `/payments/mine` 🔒 | `limit`, `offset` | The logged-in merchant's payments, newest first, with `status` and `flag_reason` (held payments are listed, but only `paid` counts toward totals). Paginated: `limit` defaults to 25 (max 1000), `offset` defaults to 0 |
 | `GET` | `/payments/mine/pending` 🔒 | — | Whether a session was reserved but hasn't landed yet (drives the "waiting" UI state) |
 | `GET` | `/links/:linkId/sessions/:muxedId` | — | The payer's own session only: `{ confirmed, payment }`, where `payment` carries amount, asset, and tx hash. The checkout page polls this. The random `muxedId` is the capability, so nothing about other payments is exposed |
 
@@ -176,8 +243,8 @@ This table lists every route in `src/admin/admin.controller.ts`, and every route
 | `GET` | `/admin/compliance/blocked-addresses` 🔐 | — | The admin-managed address blocklist |
 | `POST` | `/admin/compliance/blocked-addresses` 🔐 | `stellar_address, reason?` | 409 on a duplicate, not a silent no-op |
 | `DELETE` | `/admin/compliance/blocked-addresses/:id` 🔐 | — | Unblocks |
-| `GET` | `/admin/reconciler/status` 🔐 | — | The reconciler's current Horizon cursor + when it last moved |
-| `POST` | `/admin/reconciler/rewind` 🔐 | `cursor` | **Backward-only** — see below |
+| `GET` | `/admin/reconciler/status` 🔐 | — | One Horizon cursor per watched merchant (`cursor:<merchant_id>` rows from `watch-all`): `merchant_id`, `key`, `value`, `updated_at` |
+| `POST` | `/admin/reconciler/rewind` 🔐 | `merchant_id`, `cursor` | Rewinds one merchant's `cursor:<merchant_id>` row. **Backward-only** — see below |
 | `GET` | `/admin/withdrawal-attempts` 🔐 | — | Merchant cash-outs Konfirm has observed being started, with the anchor's last known status |
 | `POST` | `/admin/merchants/:id/password-reset` 🔐 | `reason` (required) | Emails the merchant a reset link. Only for an active account. Logged as `merchant.password-reset-sent`. Admins never see or set the password |
 | `PATCH` | `/admin/merchants/:id/tier` 🔐 | `risk_tier`, `reason?` | Sets the merchant's risk tier |
@@ -185,6 +252,7 @@ This table lists every route in `src/admin/admin.controller.ts`, and every route
 | `DELETE` | `/admin/merchants/:id/team/members/:memberId` 🔐 | — | Force-remove a member (no role guard, logged to `admin_actions`) |
 | `GET` | `/admin/links` 🔐 | — | Payment links across every merchant |
 | `GET` | `/admin/blockchain/status` 🔐 | — | Deployed contract addresses and their live status |
+| `POST` | `/admin/blockchain/channel/allowlist-tokens` 🔐 | — | Calls `set_token_allowed(true)` on the channel contract for every token the backend config expects (USDC, EURC, XLM). Run once after a fresh deploy + initialize, or every real `open_channel` fails with `TokenNotAllowed`. Needs `STELLAR_DEPLOYER_SECRET_KEY` (the contract admin); idempotent, returns a per-token result |
 | `GET` | `/admin/notifications` 🔐 | — | Events derived live from existing rows: x402 settlements, disputed payments, stuck withdrawals, blocks. Nothing is stored separately |
 | `GET` | `/admin/treasury/status` 🔐 | — | Treasury contract state and balances |
 | `GET` | `/admin/fee-revenue/summary` 🔐 | — | Fee revenue totals from confirmed payments |
@@ -193,7 +261,7 @@ This table lists every route in `src/admin/admin.controller.ts`, and every route
 | `GET` | `/admin/fee-revenue/daily` 🔐 | — | Daily fee revenue series |
 | `GET` | `/admin/users` 🔐 | — | Every payer address, with payment count and volume across all statuses |
 | `GET` | `/admin/wallets` 🔐 | — | Every address in the system with its roles (merchant, payer, blocked), in one directory |
-| `GET` | `/admin/exchange-rate/live` 🔐 | — | Current XLM and EURC to USD rates used for fee math |
+| `GET` | `/admin/exchange-rate/live` 🔐 | — | Display-only live XLM/USDC and EURC/USDC mid rates (`{ xlm, eurc }`); not used to convert payments |
 | `GET` | `/admin/exchange-rate/conversions` 🔐 | — | Rates applied to individual payments |
 | `GET` | `/admin/referrals` 🔐 | — | Referral attributions and reward status |
 | `GET` | `/admin/bazaar-listings` 🔐 | — | x402 Bazaar submissions awaiting review |
@@ -207,7 +275,7 @@ This was originally split into two delivery slices — identity plus merchant ma
 
 **The compliance blocklist covers both checkout paths, but at different points.** On the Freighter path (`POST /payments/prepare-tx`) it's checked before a transaction is ever built. On the SEP-7/QR path there's still no payer address at request time to check against anything — but the reconciler now checks every confirmed payment's payer against this same table (and the on-chain contract) immediately after recording it, holding it for review if flagged. See [Compliance](#compliance) for the full design.
 
-**The reconciler rewind endpoint enforces backward-only**, in code, for the first time — previously this was only ever the reconciler CLI's `set-cursor` command plus a warning in `docs/RUNBOOK.md` §4 ("never manually set-cursor forward past unprocessed payments — that permanently skips real transactions"). The stored cursor is either the literal string `'now'` or a numeric Horizon paging token; moving off `'now'` to any real position is always allowed, but moving back *to* `'now'`, or to any numeric value ahead of the current one, is rejected with a 400. This does **not** add process coordination — if the Rust reconciler is actively running when an admin rewinds, the same race that already existed with the CLI tool still exists; this endpoint adds a correctness guard, not a lock.
+**The reconciler rewind endpoint enforces backward-only**, in code, for the first time — previously this was only ever the reconciler CLI's `set-cursor` command plus a warning in `docs/RUNBOOK.md` §4 ("never manually set-cursor forward past unprocessed payments — that permanently skips real transactions"). The stored cursor is either the literal string `'now'` or a numeric Horizon paging token; moving off `'now'` to any real position is always allowed, but moving back *to* `'now'`, or to any numeric value ahead of the current one, is rejected with a 400. The guard is evaluated against the named merchant's own `cursor:<merchant_id>` row, the one `watch-all` actually reads. A running watch task holds its cursor in memory, so **restart the reconciler after a rewind** for it to take effect (live reload is not implemented). This does **not** add process coordination — if the Rust reconciler is actively running when an admin rewinds, the same race that already existed with the CLI tool still exists; this endpoint adds a correctness guard, not a lock.
 
 **Withdrawal-attempt tracking is admin-visibility only, not control.** Withdrawals are a live proxy to Stellar's reference anchor with no local state of their own — `withdrawal_attempts` is a thin record written when a merchant starts a cash-out (`withdrawals.controller.ts`'s `start()`, best-effort — a tracking-insert failure never blocks the real cash-out, which has already succeeded on the anchor's side by then) and refreshed by re-polling the anchor with the stored session token whenever an admin loads the list. The anchor's own JWTs are short-lived (~24h on `testanchor.stellar.org`); once one expires, that row simply stops updating rather than erroring loudly. Konfirm has no authority to change the anchor's transaction state, so there is no admin "resolve this" action here — only visibility into what the anchor is reporting. The raw token itself is never returned to the admin UI — it's a bearer credential, not a display field.
 
@@ -235,15 +303,25 @@ Every mutation an admin makes is written to `admin_actions` (who, what, on what,
 
 ```
 src/
-  auth/         signup, login, JWT session guard
-  links/        payment link creation + public projection
-  sessions/     muxed-ID reservation against a link
-  payments/     prepare-tx (Freighter), pay-uri (SEP-7), compliance check, by-merchant queries
-  withdrawals/  SEP-10/SEP-24 fiat off-ramp
-  admin-auth/   separate admin identity — guard, JWT service, login/logout/me controller
   admin/        admin resource endpoints — merchants, payments, compliance, reconciler, withdrawal-attempts — + audit logger
+  admin-auth/   separate admin identity — guard, JWT service, login/logout/me controller
+  auth/         signup, login, JWT session guard
+  bazaar/       x402 Bazaar listings — submission, review, public manifest
   common/       shared asset resolution (XLM/USDC)
   db/           Postgres pool
+  deposits/     testnet faucet guard and deposit status
+  facilitator/  x402 facilitator sweep — spend-guard, signing halt/resume
+  fees/         fee collection, settlement building and dispute flow
+  health/       health-check endpoint
+  links/        payment link creation + public projection
+  mail/         transactional email relay (password reset, invite, email change)
+  observability/ global exception filter, structured logging helpers
+  payments/     prepare-tx (Freighter), pay-uri (SEP-7), compliance check, by-merchant queries
+  referrals/    referral code generation, reward sweep, admin reporting
+  services/     shared singleton services (e.g. admin stats)
+  sessions/     muxed-ID reservation against a link
+  withdrawals/  SEP-10/SEP-24 fiat off-ramp
+  x402/         x402 single-shot payment channels and settlement
 reconciler/     Rust binary — watches Horizon, writes confirmed payments
 db/migrations/  ordered .up.sql/.down.sql pairs, applied by db/migrate.ts
 db/migrate.ts   the migration runner itself — no framework, tracks applied migrations in Postgres
@@ -315,13 +393,23 @@ real Stellar testnet and Friendbot availability.
 npm run migrate:up            # applies every pending .up.sql, in order
 npm run migrate:down          # reverts the most recently applied migration
 npm run migrate:down -- 3     # reverts the last 3
+npm run migrate:check         # fails if two migrations share a numeric prefix
 ```
+
+Prefixes must be unique: `migrate:up` (and the `migrate:check` CI step) refuses to run when two files
+share one, because the tie would be broken by file name rather than by when the migration actually
+landed.
 
 Each migration is a `NNN_name.up.sql` / `NNN_name.down.sql` pair — `db/migrate.ts` tracks what's been
 applied in a `schema_migrations` table, so `up` only ever runs what's actually pending (safe to run
 repeatedly) and `down` can genuinely undo something, not just re-run `CREATE TABLE IF NOT EXISTS` and
 hope. The migration's SQL and its tracking-table record land in the same transaction, so a failure
 can't leave the two out of sync.
+
+`schema_migrations` also stores a SHA-256 `checksum` of each applied `.up.sql` file. `migrate:up`
+verifies every recorded checksum before applying anything and fails loudly if an already-applied
+migration file has been edited — fix the file back or add a new migration instead. Rows applied before
+checksums existed have a `NULL` checksum and are backfilled on the next `up`.
 
 What's actually verified, and what isn't: the original round-trip check (apply from empty, revert one
 at a time to nothing, reapply) was done by hand when only migrations `001`–`005` existed. Since then,
@@ -353,6 +441,10 @@ BACKUP_S3_BUCKET=my-bucket db/scripts/backup.sh konfirm_dev   # also uploads off
 db/scripts/restore.sh <dump_file|s3://bucket/key> <target_db>  # restores; refuses to clobber a non-empty DB without FORCE=1
 ```
 
+A restore is all-or-nothing: it runs in a single transaction, so if it fails partway (version mismatch,
+missing role or extension, disk full) the target database is left exactly as it was. On success it prints
+row counts for `merchants`, `payments`, and `schema_migrations` to verify the restore.
+
 | Variable | Required | Notes |
 |---|---|---|
 | `BACKUP_S3_BUCKET` | No | If set, `backup.sh` uploads the dump here (via the `aws` CLI) immediately after taking it, before any local pruning runs. If unset, behavior is unchanged from before — local-only, no AWS account needed for day-to-day dev use. |
@@ -365,7 +457,9 @@ restoring from the real off-machine copy is the same one command as restoring fr
 Locally, a daily backup still runs via cron (`crontab -l` to see it) at 03:00 — this is dev-machine
 scheduling only, not something checked into git; the production equivalent is a Railway Cron Job
 service (see [Deployment](#deployment)) running against the database's private connection string,
-never a host crontab. Both scripts have been run for real — restoring into a scratch database and
+never a host crontab. The production schedule is the `cronSchedule` in `db/scripts/railway.json`
+(`0 3 * * *`, UTC) — that file is the source of truth, so a recreated service gets the same schedule
+without relying on a dashboard setting. Both scripts have been run for real — restoring into a scratch database and
 diffing every table's row count against the original, not just checking that `pg_dump` exited zero.
 
 ## Rate limiting
@@ -405,7 +499,8 @@ documented above.
 ## Compliance
 
 Every payment is screened against the same deployed Soroban contract (`is_allowed`, contract id
-`CDDVLE2DZQAYFY3Z2Z74TUNNPC4ROUACSBXOB2P64IT75EZFAQXSRSXY`) — the API (`payments.service.ts`,
+set by `COMPLIANCE_CONTRACT_ID` for the environment, defaulting to the testnet preset in
+`src/common/stellar-network.ts`) — the API (`payments.service.ts`,
 `x402.service.ts`) calls it directly over Soroban RPC via `src/common/onchain-compliance.ts`
 (`@stellar/stellar-sdk/contract`'s `Client`, simulate-only — `is_allowed` never mutates state, so no
 signing or submission is needed); the reconciler's `compliance.rs` does the same over RPC now too, via
@@ -520,10 +615,10 @@ one, not a generic template.
 - **QR payers' fees are settled by the merchant, not by the payer.** A merchant who never settles keeps a debt on their account. Enforcement is visibility and suspension, not an automatic block.
 - **Fees are collected only in USDC.** The treasury contract takes one token, so XLM and EURC fee balances accumulate unswept.
 
-- **Testnet only, and enforced.** `STELLAR_NETWORK=mainnet` is refused at boot. Horizon and RPC endpoints are configurable, but the USDC/EURC issuers, contract ids, USDC SAC id, and testnet anchor are still testnet values. The full list is in `src/common/stellar-network.ts`. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
+- **Mainnet has never been run.** `STELLAR_NETWORK=mainnet` boots only when every required identifier is set explicitly and each one is a valid Stellar strkey; otherwise boot fails and names what is missing or invalid. Testnet defaults are never used on mainnet. The required list is in [docs/specs/06-mainnet.md](docs/specs/06-mainnet.md) and `src/common/stellar-network.ts`. Setting the variables makes the process start, which is not the same as the system working. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
 - **XLM, USDC, and EURC.** All three resolve through `resolveAsset()` and get real fee/net USD math via the reconciler's live order-book conversion (see `reconciler/src/horizon.rs`'s `xlm_usdc_rate`/`eurc_usdc_rate`) — no other currency is wired up.
 - **SEP-7/QR compliance screening is after-the-fact, not preventive** — by the time the reconciler can check it, the payment has already landed on-chain. See [Compliance](#compliance) for the full design; this is an architectural ceiling of the SEP-7 flow itself, not something a code change on Konfirm's side can move earlier.
-- **The reconciler watches one merchant address per process.** Fine for a pilot; a real deployment needs either one process per merchant or a multi-account watch loop.
+- **`watch-all` runs every active merchant in one process**, so a crash or restart pauses all of them together. The shipped `reconciler/Dockerfile` still runs single-merchant `watch` for `MERCHANT_STELLAR_ADDRESS` until the Dockerfile entrypoint is switched (#487).
 - Fails open, loudly, if the compliance contract is unreachable (logged, never silent) — a deliberate choice, not an oversight.
 - **The compliance blocklist and reconciler rewind guard don't reach the SEP-7/QR checkout path or process-level coordination respectively** — see the [Admin](#admin) section above for exactly what each does and doesn't cover.
 - **Withdrawal-attempt tracking is visibility only** — Konfirm has no authority over the anchor's own transaction state, so there's no admin "resolve this" action, only a record of what the anchor last reported.
@@ -538,7 +633,7 @@ private networking:
 |---|---|---|---|
 | `api` | `/Dockerfile` | Yes | The NestJS app — `railway.json` at repo root |
 | `reconciler` | `reconciler/Dockerfile` | No | Watches Horizon, writes confirmed payments — `reconciler/railway.json`, restart-always |
-| backup cron | repo root, custom start command | No | Runs `db/scripts/backup.sh` on a schedule against the private `DATABASE_URL` — configured directly in the Railway dashboard as a Cron Job service, not a checked-in config file (a third service sharing the repo root can't share the default-discovered `railway.json` filename with `api`) |
+| backup cron | `db/scripts/Dockerfile` | No | Runs `db/scripts/backup.sh` on a schedule against the private `DATABASE_URL` — `db/scripts/railway.json` sets `dockerfilePath: db/scripts/Dockerfile`, so it no longer needs to share the root-level `railway.json` with the `api` service |
 
 Neither `Dockerfile` builds the `stellar` CLI from source anymore. The root `Dockerfile` (the `api`
 service) never did; `reconciler/Dockerfile` used to (`cargo install --locked stellar-cli`, for
@@ -564,23 +659,6 @@ policy relaunches it — same safety net `while true; do cargo run -- watch ...;
 
 See `.env.example` for the complete list of environment variables to set on each service.
 
-### Render (the `api` service only)
-
-`render.yaml` at repo root is a Blueprint for just the `api` service plus a managed Postgres —
-Render's free tier doesn't offer background workers or cron jobs, so the `reconciler` and backup
-cron still need Railway (or any host that supports a long-running process) until that changes.
-This is meant for getting the API itself reachable quickly — a live checkout flow needs the
-reconciler too, but login, link creation, and the admin pages all work against `api` alone.
-
-Render auto-detects `render.yaml` when you connect the repo: **New +** → **Blueprint** → pick
-`Konfirm-xyz/konfirm-backend`. It provisions the free Postgres and the web service, generates
-`JWT_SECRET`/`ADMIN_JWT_SECRET`, and runs `npm run migrate:up` before every start. Four values are
-marked `sync: false` in the blueprint and need to be pasted in by hand on the Render dashboard
-before the first deploy will boot cleanly: `APP_URL` (the Vercel frontend's URL),
-`FACILITATOR_SECRET_KEY`, `STELLAR_DEPLOYER_SECRET_KEY`, and `PLATFORM_FEE_SECRET_KEY` — see [Keys](docs/KEYS.md) for what each one is. Render deletes its free
-Postgres databases 30 days after creation, unconditionally, not just on inactivity — treat this as
-a demo/pilot deployment, not the long-term home for real merchant data.
-
 ### What only a human can do here
 
 I don't have credentials for any of this — these steps need to be done directly, not asked for:
@@ -605,3 +683,16 @@ I don't have credentials for any of this — these steps need to be done directl
 
 <!-- handsoff-issue-62 -->
 - #62: README API reference omits the referral and public Bazaar endpoints
+
+<!-- handsoff-issue-436 -->
+- #436: PATCH /auth/me's updateNameSchema doesn't trim, so a whitespace-only business name is accepted
+
+<!-- handsoff-issue-438 -->
+- #438: No endpoint to resend the signup verification email, though AuthService.signup promises one
+<!-- handsoff-issue-429 -->
+- #429: Owner password reset/change doesn't revoke the owner's merchant_members sessions or credentials
+<!-- handsoff-issue-489 -->
+- #489: effective_fee_bps uses Merchant.fee_bps cached at task start — admin fee-rate changes ignored until restart
+
+<!-- handsoff-issue-490 -->
+- #490: watch_all keys tasks by id only — payout-address change keeps polling old address; dead tasks never respawn

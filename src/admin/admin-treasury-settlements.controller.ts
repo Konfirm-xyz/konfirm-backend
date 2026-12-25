@@ -9,9 +9,9 @@ import { AdminActionsService } from './admin-actions.service';
 import { AdminTreasurySettlementsService } from './admin-treasury-settlements.service';
 
 // Deliberately a separate controller/route group from AdminController
-// (admin.controller.ts) rather than added to it -- see backend#217 and
-// docs/VERIFY.md: that file does not currently compile, and new work
-// should not depend on it until it's fixed.
+// (admin.controller.ts) rather than added to it: every route here needs the
+// class-level @AdminRoles('superadmin') restriction, which the general admin
+// controller does not apply.
 //
 // Every propose_settlement/approve_settlement/execute_settlement call
 // requires require_signer -- a real treasury signer's own key. This
@@ -97,6 +97,7 @@ export class AdminTreasurySettlementsController {
       'Never trusts a claimed amount/merchant/status, only what get_settlement actually returns.',
   })
   @ApiParam({ name: 'id', description: 'on-chain settlement id', type: 'string' })
+  @ApiResponse({ status: 404, description: 'No such settlement on-chain.' })
   @ApiResponse({ status: 200, description: 'The freshly-synced settlement record.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async sync(@Param('id') id: string, @Req() req: AuthedAdminRequest) {
@@ -120,7 +121,7 @@ export class AdminTreasurySettlementsController {
       'returns.',
   })
   @ApiBody(zodBody(proposeSchema, 'Proposer address, merchant address, and amount'))
-  @ApiResponse({ status: 200 | 201, description: '{ build_token, unsigned_xdr, network_passphrase, tx_hash }.' })
+  @ApiResponse({ status: 200, description: '{ build_token, unsigned_xdr, network_passphrase, tx_hash }.' })
   @ApiResponse({ status: 400, description: 'Invalid input or simulation failed.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async propose(
@@ -145,7 +146,7 @@ export class AdminTreasurySettlementsController {
   })
   @ApiParam({ name: 'id', description: 'on-chain settlement id', type: 'string' })
   @ApiBody(zodBody(approveSchema, 'Signer address'))
-  @ApiResponse({ status: 200 | 201, description: '{ build_token, unsigned_xdr, network_passphrase, tx_hash }.' })
+  @ApiResponse({ status: 200, description: '{ build_token, unsigned_xdr, network_passphrase, tx_hash }.' })
   @ApiResponse({ status: 400, description: 'Invalid input or simulation failed.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async approve(
@@ -170,7 +171,7 @@ export class AdminTreasurySettlementsController {
   })
   @ApiParam({ name: 'id', description: 'on-chain settlement id', type: 'string' })
   @ApiBody(zodBody(executeSchema, 'Caller (signer) address'))
-  @ApiResponse({ status: 200 | 201, description: '{ build_token, unsigned_xdr, network_passphrase, tx_hash }.' })
+  @ApiResponse({ status: 200, description: '{ build_token, unsigned_xdr, network_passphrase, tx_hash }.' })
   @ApiResponse({ status: 400, description: 'Invalid input or simulation failed.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   async execute(
@@ -194,10 +195,11 @@ export class AdminTreasurySettlementsController {
     description:
       'Verifies the signed XDR hashes to exactly what Konfirm built for this build_token, then submits it and ' +
       'polls for confirmation. Re-syncs the settlement mirror row from chain afterward -- never from anything ' +
-      'the client claims.',
+      'the client claims. If that re-sync fails after the transaction confirmed, the response still reports ' +
+      'success with mirror_sync_pending: true instead of a 500.',
   })
   @ApiBody(zodBody(submitSchema, 'Signed XDR and the build_token returned by propose/approve/execute'))
-  @ApiResponse({ status: 200 | 201, description: 'The freshly-synced settlement record, plus tx_hash.' })
+  @ApiResponse({ status: 200, description: 'The freshly-synced settlement record, plus tx_hash.' })
   @ApiResponse({ status: 400, description: 'Hash mismatch, malformed XDR, or the network rejected it.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
   @ApiResponse({ status: 404, description: 'build_token not found.' })
@@ -206,10 +208,15 @@ export class AdminTreasurySettlementsController {
     @Req() req: AuthedAdminRequest,
   ) {
     const result = await this.settlements.submitSigned(body.signed_xdr, body.build_token);
+    // A confirmed transaction whose mirror re-read failed still counts as a
+    // successful submit -- log it as such, flagging that the mirror needs a
+    // retry, rather than letting the admin see a failed action.
+    const mirrorSyncPending = 'mirror_sync_pending' in result;
     await this.actions.log(req.admin.id, 'treasury_settlement.submit', 'treasury_settlement', result.onchain_settlement_id, {
-      status: result.status,
-      approvals_count: result.approvals_count,
+      status: mirrorSyncPending ? 'submitted' : result.status,
+      approvals_count: mirrorSyncPending ? null : result.approvals_count,
       tx_hash: result.tx_hash,
+      mirror_sync_pending: mirrorSyncPending,
     });
     return result;
   }

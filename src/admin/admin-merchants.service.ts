@@ -1,15 +1,24 @@
 import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
+import type { AuditHook } from './admin-actions.service';
 
 @Injectable()
 export class AdminMerchantsService {
-  async list(limit = 50, offset = 0) {
+  async list(status?: string, limit = 50, offset = 0) {
+    const params: unknown[] = [];
+    let where = '';
+    if (status) {
+      params.push(status);
+      where = `WHERE status = $${params.length}`;
+    }
+    params.push(limit, offset);
     const { rows } = await pool.query(
       `SELECT id, email, name, status, risk_tier, fee_bps, stellar_base_address, created_at
        FROM merchants
+       ${where}
        ORDER BY created_at DESC
-       LIMIT $1 OFFSET $2`,
-      [limit, offset],
+       LIMIT $${params.length - 1} OFFSET $${params.length}`,
+      params,
     );
     return rows;
   }
@@ -29,14 +38,18 @@ export class AdminMerchantsService {
   }
 
   async setStatus(id: string, status: 'active' | 'suspended') {
+    // The FROM subquery reads the pre-update row (locked FOR UPDATE), so the
+    // previous status comes back from the same statement for the audit log.
     const { rows } = await pool.query(
-      `UPDATE merchants SET status = $2, updated_at = NOW()
-       WHERE id = $1
-       RETURNING id, email, name, status`,
+      `UPDATE merchants m SET status = $2, updated_at = NOW()
+       FROM (SELECT id, status FROM merchants WHERE id = $1 FOR UPDATE) old
+       WHERE m.id = old.id
+       RETURNING m.id, m.email, m.name, m.status, old.status AS previous_status`,
       [id, status],
     );
     if (rows.length === 0) throw new NotFoundException('merchant not found');
-    return rows[0];
+    const { previous_status: previous, ...merchant } = rows[0];
+    return { merchant, previous: previous as string };
   }
 
   // risk_tier already existed on this table and was already displayed
@@ -101,14 +114,24 @@ export class AdminMerchantsService {
 
     sets.push('updated_at = NOW()');
 
-    const { rows } = await pool.query(
-      `UPDATE merchants SET ${sets.join(', ')}
-       WHERE id = $1
-       RETURNING id, email, name, stellar_base_address, status, risk_tier`,
-      params,
-    );
-    if (rows.length === 0) throw new NotFoundException('merchant not found');
-    return rows[0];
+    // The pre-check above is only a fast path: a concurrent update can claim
+    // the same email between it and the UPDATE, so the unique index is the
+    // real guard. Catch its 23505 and map it to the same 409.
+    try {
+      const { rows } = await pool.query(
+        `UPDATE merchants SET ${sets.join(', ')}
+         WHERE id = $1
+         RETURNING id, email, name, stellar_base_address, status, risk_tier`,
+        params,
+      );
+      if (rows.length === 0) throw new NotFoundException('merchant not found');
+      return rows[0];
+    } catch (err) {
+      if ((err as { code?: string }).code === '23505') {
+        throw new ConflictException('an account with this email already exists');
+      }
+      throw err;
+    }
   }
 
   // fee_bps is the base rate charged at checkout (see effective-fee.ts) and
@@ -116,16 +139,30 @@ export class AdminMerchantsService {
   // admin set a negotiated/comped rate manually, mirroring setTier: the FROM
   // subquery reads the pre-update row (locked FOR UPDATE) so the previous
   // rate comes back from the same statement for the audit log.
-  async setFeeBps(id: string, feeBps: number) {
-    const { rows } = await pool.query(
-      `UPDATE merchants m SET fee_bps = $2, updated_at = NOW()
-       FROM (SELECT id, fee_bps FROM merchants WHERE id = $1 FOR UPDATE) old
-       WHERE m.id = old.id
-       RETURNING m.id, m.email, m.name, m.fee_bps, old.fee_bps AS previous_fee_bps`,
-      [id, feeBps],
-    );
-    if (rows.length === 0) throw new NotFoundException('merchant not found');
-    const { previous_fee_bps: previous, ...merchant } = rows[0];
-    return { merchant, previous: previous as number };
+  // The audit hook runs in the same transaction as the update so the audit
+  // row and the fee change commit or roll back together (#529).
+  async setFeeBps(id: string, feeBps: number, audit?: AuditHook<{ merchant: Record<string, unknown>; previous: number }>) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows } = await client.query(
+        `UPDATE merchants m SET fee_bps = $2, updated_at = NOW()
+         FROM (SELECT id, fee_bps FROM merchants WHERE id = $1 FOR UPDATE) old
+         WHERE m.id = old.id
+         RETURNING m.id, m.email, m.name, m.fee_bps, old.fee_bps AS previous_fee_bps`,
+        [id, feeBps],
+      );
+      if (rows.length === 0) throw new NotFoundException('merchant not found');
+      const { previous_fee_bps: previous, ...merchant } = rows[0];
+      const result = { merchant, previous: previous as number };
+      if (audit) await audit(client, result);
+      await client.query('COMMIT');
+      return result;
+    } catch (err) {
+      await client.query('ROLLBACK');
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }

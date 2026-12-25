@@ -1,8 +1,7 @@
 /// <reference path="../common/stellar-sdk-contract.d.ts" />
-import { Injectable } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Client } from '@stellar/stellar-sdk/contract';
 import type { AssembledTransaction, MethodOptions } from '@stellar/stellar-sdk/contract';
-import { Networks } from '@stellar/stellar-sdk';
 import { withRetry } from '../common/retry';
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID, TREASURY_SIGNERS, DEPLOYER_ADDRESS } from '../common/stellar-network';
@@ -33,6 +32,15 @@ function getUsdcClient(): Promise<Client & SacTokenContract> {
 
 @Injectable()
 export class AdminTreasuryService {
+  private readonly logger = new Logger(AdminTreasuryService.name);
+
+  // Note on balances: a Soroban contract (C... address) has no classic
+  // account, so it has no trustlines. Its USDC balance is SAC contract data,
+  // read below via the SAC `balance({ id })` call. The contract id's 32 bytes
+  // re-encoded as a G... address belongs to nobody, so checking that address
+  // for a trustline (the old usdc_trustline field) could never be meaningful.
+  // A successful SAC balance read (`reachable`) is the usable-token signal.
+
   async status() {
     let usdcBalance: string | null = null;
     let reachable = true;
@@ -48,8 +56,7 @@ export class AdminTreasuryService {
     } catch (err) {
       reachable = false;
       clientPromise = null;
-      // eslint-disable-next-line no-console
-      console.warn('[admin] could not read treasury USDC balance', err);
+      this.logger.warn(`could not read treasury USDC balance: ${(err as Error)?.message ?? err}`);
     }
 
     return {

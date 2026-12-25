@@ -1,4 +1,4 @@
-import { CanActivate, ExecutionContext, Injectable, SetMetadata, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable, SetMetadata, UnauthorizedException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
 import { pool } from '../db/pool';
@@ -37,9 +37,14 @@ export class AdminGuard implements CanActivate {
 
     // Same session_version check as AuthGuard: logout bumps it, so a token
     // issued before logout stops working server-side, not just client-side.
-    const { rows } = await pool.query('SELECT session_version FROM admins WHERE id = $1', [claims.id]);
+    const { rows } = await pool.query('SELECT session_version, status FROM admins WHERE id = $1', [claims.id]);
     if (!rows[0] || rows[0].session_version !== (claims.sv ?? 0)) {
       throw new UnauthorizedException('session expired or invalid — please log in again');
+    }
+    // Deactivated admins (#249) are rejected here rather than only at login,
+    // so an already-issued cookie stops working at the next request.
+    if (rows[0].status === 'deactivated') {
+      throw new UnauthorizedException('this admin account has been deactivated');
     }
 
     // Strip the internal session version so it never reaches a response body.
@@ -51,7 +56,9 @@ export class AdminGuard implements CanActivate {
       context.getClass(),
     ]);
     if (allowed && allowed.length > 0 && !allowed.includes(admin.role)) {
-      throw new UnauthorizedException('your admin role does not permit this action');
+      // 403, not 401: the session is valid, the role just isn't permitted.
+      // A 401 would read to clients as "you've been logged out".
+      throw new ForbiddenException('your admin role does not permit this action');
     }
 
     req.admin = admin;

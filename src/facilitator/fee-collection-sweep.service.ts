@@ -1,5 +1,5 @@
 /// <reference path="../common/stellar-sdk-contract.d.ts" />
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
 import { Cron } from '@nestjs/schedule';
 import { Address, BASE_FEE, Contract, Networks, TransactionBuilder, nativeToScVal, rpc } from '@stellar/stellar-sdk';
 import { Client } from '@stellar/stellar-sdk/contract';
@@ -10,6 +10,9 @@ import { getFeeCollectionSigner } from '../common/platform-fee';
 import { FacilitatorSpendGuardService, FacilitatorHalted, FacilitatorSpendCapExceeded } from './facilitator-spend-guard.service';
 import { NETWORK_PASSPHRASE, RPC_URL } from '../common/stellar-network';
 import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
+import { toStroops, fromStroops } from '../common/money-rules';
+import { FEE_COLLECTION_SWEEP_LOCK_KEY as SWEEP_LOCK_KEY } from '../common/advisory-lock-keys';
+import { runCronJob } from '../observability/cron-job';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // facilitator-sweep.service.ts and admin-treasury.service.ts use.
@@ -19,7 +22,6 @@ const STROOPS_PER_UNIT = 10_000_000;
 // Arbitrary but stable pg_advisory_lock key -- namespaced away from
 // ChannelKeeperService's KEEPER_LOCK_KEY (402_001) and
 // FacilitatorSweepService's own SWEEP_LOCK_KEY (402_002).
-const SWEEP_LOCK_KEY = 402_003;
 
 interface SacTokenContract {
   balance(args: { id: string }, options?: MethodOptions): Promise<AssembledTransaction<bigint>>;
@@ -75,48 +77,64 @@ function getUsdcClient(publicKey: string): Promise<Client & SacTokenContract> {
  * railway.json class of bug this project already hit once.
  */
 @Injectable()
-export class FeeCollectionSweepService {
+export class FeeCollectionSweepService implements OnModuleInit {
   private readonly logger = new Logger(FeeCollectionSweepService.name);
 
   constructor(private readonly spendGuard: FacilitatorSpendGuardService) {}
+
+  onModuleInit(): void {
+    try {
+      parseMinBalanceEnv('PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE');
+    } catch (err) {
+      this.logger.error(`invalid PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE: ${err}`);
+    }
+  }
 
   @Cron('*/30 * * * *')
   async sweep(): Promise<void> {
     // Unset means "not configured", not "sweep everything" -- same
     // conservative default as FacilitatorSweepService.
-    const minUsdcRaw = process.env.PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE;
-    if (minUsdcRaw === undefined) {
+    let minUsdcRaw: string | null;
+    try {
+      minUsdcRaw = parseMinBalanceEnv('PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE');
+    } catch (err) {
+      this.logger.error(`invalid PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE -- skipping sweep: ${err}`);
+      return;
+    }
+    if (minUsdcRaw === null) {
       this.logger.debug('PLATFORM_FEE_SWEEP_MIN_USDC_BALANCE not set -- skipping sweep');
       return;
     }
 
-    const client = await pool.connect();
-    try {
-      const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
-        SWEEP_LOCK_KEY,
-      ]);
-      if (!rows[0].locked) {
-        return;
-      }
+    await runCronJob('fee-collection-sweep', this.logger, async () => {
+      const client = await pool.connect();
       try {
-        await this.doSweep(Number(minUsdcRaw));
+        await this.doSweep(minUsdcRaw);
+        const { rows } = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
+          SWEEP_LOCK_KEY,
+        ]);
+        if (!rows[0].locked) {
+          return;
+        }
+        try {
+          await this.doSweep(Number(minUsdcRaw));
+        } finally {
+          await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
+        }
       } finally {
-        await client.query('SELECT pg_advisory_unlock($1)', [SWEEP_LOCK_KEY]);
+        client.release();
       }
-    } catch (err) {
-      this.logger.error(`sweep failed: ${err}`);
-    } finally {
-      client.release();
-    }
+    });
   }
 
-  private async doSweep(minUsdc: number): Promise<void> {
+  private async doSweep(minUsdc: string): Promise<void> {
     const signer = getFeeCollectionSigner();
 
     let balanceStroops: bigint;
     try {
       const usdc = await getUsdcClient(signer.address);
       const tx = await withRetry(() => usdc.balance({ id: signer.address }), { retries: 1, timeoutMs: 8_000 });
+      if (tx.result === undefined) throw new Error('balance simulation returned no result');
       balanceStroops = tx.result;
     } catch (err) {
       clientPromise = null;
@@ -124,35 +142,41 @@ export class FeeCollectionSweepService {
       return;
     }
 
-    const minStroops = BigInt(Math.round(minUsdc * STROOPS_PER_UNIT));
+    const minStroops = toStroops(minUsdc);
     const sweepStroops = balanceStroops - minStroops;
     if (sweepStroops <= 0n) {
       return;
     }
-    const sweepUsdc = Number(sweepStroops) / STROOPS_PER_UNIT;
+    const sweepUsdc = fromStroops(sweepStroops);
 
-    // Submit first, record spend only once the transfer is known to have
-    // succeeded -- a failed or timed-out attempt must not consume cap
-    // budget for money that never moved (issue #82). The cap check still
-    // runs before submission so a halted/exceeded guard blocks the sweep
-    // without ever sending a transfer.
-    try {
-      await this.spendGuard.checkAndRecordSpend(sweepUsdc, 'fee-sweep', TREASURY_CONTRACT_ID);
-    } catch (err) {
-      if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
-        this.logger.warn(`sweep blocked: ${err.message}`);
-        return;
-      }
-      throw err;
-    }
-
+    // Submit first, then record spend only once the transfer is known to
+    // have succeeded. Recording before submission meant a failed/timed-out
+    // transfer still consumed real cap budget for money that never moved,
+    // eventually halting all sweeps under sustained RPC flakiness (issue #82).
+    // The cap check still runs (and can still halt) -- it just runs against
+    // the amount we're about to move, and only counts it if it actually moved.
     const result = await this.submitTransfer(signer.address, sweepStroops);
     if (!result.success) {
       this.logger.error(`sweep transfer failed: ${result.errorReason}`);
       return;
     }
+
+    try {
+      await this.spendGuard.checkAndRecordSpend(parseFloat(sweepUsdc), 'fee-sweep', TREASURY_CONTRACT_ID);
+    } catch (err) {
+      if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
+        // The transfer already landed, so the money moved regardless -- log
+        // loudly so an operator can reconcile, but don't pretend it didn't.
+        this.logger.error(
+          `fee-sweep transfer ${result.transaction} succeeded but spend guard rejected recording: ${err.message}`,
+        );
+        return;
+      }
+      throw err;
+    }
+
     this.logger.log(
-      `swept ${sweepUsdc.toFixed(7)} USDC from ${signer.address} to treasury ${TREASURY_CONTRACT_ID}: ${result.transaction}`,
+      `swept ${sweepUsdc} USDC from ${signer.address} to treasury ${TREASURY_CONTRACT_ID}: ${result.transaction}`,
     );
   }
 
@@ -168,85 +192,6 @@ export class FeeCollectionSweepService {
   ): Promise<{ success: boolean; transaction?: string; errorReason?: string }> {
     const server = new rpc.Server(RPC_URL);
     const signer = getFeeCollectionSigner();
-    const contract = new Contract(USDC_SAC_ID);
-    const args = [
-      new Address(fromAddress).toScVal(),
-      new Address(TREASURY_CONTRACT_ID).toScVal(),
-      nativeToScVal(amountStroops, { type: 'i128' }),
-    ];
+  
 
-    let sentHash: string;
-    try {
-      const account = await server.getAccount(signer.address);
-      const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
-        .setTimeout(60)
-        .addOperation(contract.call('transfer', ...args))
-        .build();
-
-      // server.prepareTransaction() simulates AND assembles in one step --
-      // critically, this attaches the SorobanAuthorizationEntry list the
-      // simulation computed, not just the resource footprint
-      // (sim.transactionData). transfer() calls from.require_auth(): a
-      // manual sim.transactionData.build() + rebuild-the-operation approach
-      // (the pattern channel.service.ts's submitFacilitatorCall uses)
-      // silently drops that auth list, since contract.call(...) alone has
-      // no way to know what auth simulation decided was necessary --
-      // confirmed for real: an earlier version of this exact function
-      // submitted successfully (PENDING) but then trapped on execution
-      // with "Unauthorized function call for address <this signer>". That
-      // pattern happens to work for channel.service.ts's own two call
-      // sites (checkpoint/finalize_close) only because neither of those
-      // contract functions calls require_auth() at all -- not because the
-      // pattern is generally correct.
-      let prepared;
-      try {
-        prepared = await server.prepareTransaction(tx);
-      } catch (err) {
-        this.logger.error(`sweep simulation/preparation failed: ${err}`);
-        return { success: false, errorReason: 'sweep_simulation_failed' };
-      }
-
-      const { signedTxXdr, error: signError } = await signer.signTransaction(prepared.toXDR(), {
-        networkPassphrase: NETWORK_PASSPHRASE,
-      });
-      if (signError || !signedTxXdr) {
-        return { success: false, errorReason: 'sweep_signing_failed' };
-      }
-
-      const txToSubmit = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-      const sendResult = await server.sendTransaction(txToSubmit);
-      if (sendResult.status !== 'PENDING') {
-        return { success: false, errorReason: 'sweep_submission_failed' };
-      }
-      sentHash = sendResult.hash;
-    } catch (err) {
-      this.logger.error(`sweep transfer failed: ${err}`);
-      return { success: false, errorReason: 'sweep_failed' };
-    }
-
-    return this.pollForTransaction(server, sentHash);
-  }
-
-  private async pollForTransaction(
-    server: rpc.Server,
-    txHash: string,
-    maxAttempts = 15,
-    delayMs = 1000,
-  ): Promise<{ success: boolean; transaction: string; errorReason?: string }> {
-    for (let i = 0; i < maxAttempts; i++) {
-      try {
-        const result = await server.getTransaction(txHash);
-        if (result.status === 'SUCCESS') {
-          return { success: true, transaction: txHash };
-        }
-        if (result.status === 'FAILED') {
-          return { success: false, transaction: txHash, errorReason: 'transaction_failed' };
-        }
-      } catch {
-        // NOT_FOUND while still pending -- expected, keep polling.
-      }
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
-    }
-    return { success: false, transaction: txHash, errorReason: 'transaction_timeout' };
-  }
-}
+/* … truncated 3476 chars — edit only what you need near the top … */

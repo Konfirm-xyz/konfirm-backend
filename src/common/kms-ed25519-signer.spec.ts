@@ -69,6 +69,39 @@ describe('createKmsEd25519Signer', () => {
     expect(rebuilt.signatures.length).toBe(1);
   });
 
+  it('signs a fee-bump envelope and attaches a valid signature for the derived address (#464)', async () => {
+    const keypair = Keypair.random();
+    mockKmsFor(keypair);
+    const signer = await createKmsEd25519Signer('test-key-id');
+
+    const innerAccount = new Account(signer.address, '0');
+    const innerTx = new TransactionBuilder(innerAccount, { fee: '100', networkPassphrase: NETWORK_PASSPHRASE })
+      .addOperation(Operation.bumpSequence({ bumpTo: '1' }))
+      .setTimeout(30)
+      .build();
+    innerTx.sign(keypair);
+
+    const feeBump = TransactionBuilder.buildFeeBumpTransaction(
+      keypair,
+      '200',
+      innerTx,
+      NETWORK_PASSPHRASE,
+    );
+
+    const { signedTxXdr, error } = await signer.signTransaction(feeBump.toXDR(), {
+      networkPassphrase: NETWORK_PASSPHRASE,
+    });
+    expect(error).toBeUndefined();
+    expect(signedTxXdr).toBeDefined();
+
+    const rebuilt = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
+    expect(rebuilt).toBeInstanceOf(TransactionBuilder.FeeBumpTransaction);
+    expect(rebuilt.signatures.length).toBe(1);
+    expect(rebuilt.signatures[0].hint().toString('hex')).toBe(
+      Buffer.from(keypair.rawPublicKey()).subarray(-4).toString('hex'),
+    );
+  });
+
   it('fails closed with an error result, not a thrown exception, when networkPassphrase is missing', async () => {
     const keypair = Keypair.random();
     mockKmsFor(keypair);
@@ -114,6 +147,30 @@ describe('createKmsEd25519Signer', () => {
       throw new Error('unexpected');
     });
     await expect(createKmsEd25519Signer('test-key-id')).rejects.toThrow('unexpected Ed25519 public key length');
+  });
+
+  it('rejects a 63-byte signature from KMS rather than silently attaching a corrupt one (#368)', async () => {
+    const keypair = Keypair.random();
+    send.mockImplementation((command: { __type: string }) => {
+      if (command.__type === 'GetPublicKey') {
+        return Promise.resolve({ PublicKey: Buffer.concat([ED25519_SPKI_PREFIX, keypair.rawPublicKey()]) });
+      }
+      if (command.__type === 'Sign') {
+        // Return a 63-byte signature — one byte short of the required 64.
+        return Promise.resolve({ Signature: keypair.sign(Buffer.alloc(32)).slice(0, 63) });
+      }
+      throw new Error(`unexpected command ${command.__type}`);
+    });
+    const signer = await createKmsEd25519Signer('test-key-id');
+
+    const account = new Account(signer.address, '0');
+    const tx = new TransactionBuilder(account, { fee: '100', networkPassphrase: NETWORK_PASSPHRASE })
+      .addOperation(Operation.bumpSequence({ bumpTo: '1' }))
+      .setTimeout(30)
+      .build();
+
+    const result = await signer.signTransaction(tx.toXDR(), { networkPassphrase: NETWORK_PASSPHRASE });
+    expect(result.error?.message).toMatch(/unexpected Ed25519 signature length.*63.*64/);
   });
 
   it('signAuthEntry throws rather than silently producing an invalid result, since it has no real implementation yet', async () => {

@@ -4,7 +4,7 @@ import { createEd25519Signer } from '@x402/stellar';
 import type { Ed25519Signer } from '@x402/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import { createKmsEd25519Signer } from './kms-ed25519-signer';
-import { NETWORK_CAIP2 } from './stellar-network';
+import { NETWORK_CAIP2, TREASURY_SIGNERS } from './stellar-network';
 
 const execFileAsync = promisify(execFile);
 
@@ -92,7 +92,51 @@ export function assertKmsFacilitatorIsSeparate(facilitatorAddress: string, env: 
   }
 }
 
+// Boot-time counterpart to assertSeparateHotKeys for the KMS path: derive the
+// facilitator address from KMS and run the same separation check before the
+// app accepts traffic, instead of waiting for the first signer use. A no-op
+// when FACILITATOR_KMS_KEY_ID is unset (raw-key path, covered above).
+export async function assertKmsFacilitatorIsSeparateAtBoot(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const kmsKeyId = env.FACILITATOR_KMS_KEY_ID;
+  if (!kmsKeyId) return;
+  const signer = await createKmsEd25519Signer(kmsKeyId);
+  assertKmsFacilitatorIsSeparate(signer.address, env);
+}
+
 let signerPromise: Promise<Ed25519Signer> | null = null;
+
+// Treasury signers (deployer/signer2/signer3) are cold identities: they
+// only ever sign propose_settlement/approve_settlement/execute_settlement,
+// never a hot path. Each one is configured as a KMS key id
+// (TREASURY_SIGNER_KMS_KEY_IDS, comma-separated, same order as
+// TREASURY_SIGNERS) so the private key material never exists in this
+// process -- see kms-ed25519-signer.ts. Memoized per key id: deriving the
+// address is a KMS GetPublicKey round trip, not something to repeat per
+// request.
+const treasurySignerPromises = new Map<string, Promise<Ed25519Signer>>();
+
+export function getTreasurySigner(kmsKeyId: string): Promise<Ed25519Signer> {
+  let promise = treasurySignerPromises.get(kmsKeyId);
+  if (!promise) {
+    promise = createKmsEd25519Signer(kmsKeyId);
+    treasurySignerPromises.set(kmsKeyId, promise);
+  }
+  return promise;
+}
+
+// Resolves the KMS key id configured for a treasury signer's on-chain
+// address. Returns null when that signer has no KMS key configured, which
+// is the signal to fall back to the manual Freighter build/submit path --
+// this ships dark, exactly like FACILITATOR_KMS_KEY_ID does.
+export function treasurySignerKeyIdFor(address: string): string | null {
+  const keyIds = (process.env.TREASURY_SIGNER_KMS_KEY_IDS ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const index = TREASURY_SIGNERS.indexOf(address);
+  if (index === -1) return null;
+  return keyIds[index] ?? null;
+}
 
 // Ships dark: FACILITATOR_KMS_KEY_ID unset means byte-for-byte the same
 // behavior as before this change (raw secret key, env var or CLI
@@ -124,22 +168,55 @@ export function getFacilitatorSigner(): Promise<Ed25519Signer> {
 // shot settlement, channel open/close, and the keeper's checkpoint/
 // finalize_close — signs with this same signer/account, so two of them
 // racing (e.g. two concurrent /x402/settle calls, or a settle landing
-// mid-sweep) independently fetch the same "current" sequence number and
-// only one submission survives; the other fails with a bad-sequence
-// error. A simple promise-chained queue serializes just the
-// fetch-sequence-through-submit critical section across every call site
-// sharing this signer, without needing a distributed lock — there is only
-// ever one process holding this signer's key. Chained with `.then(fn, fn)`
-// rather than `.finally()` so the queue always advances to the next
-// waiter regardless of whether the previous submission succeeded or
-// threw — a `.finally()` here would still surface the rejection.
+// while the keeper is checkpointing) would collide on the sequence number
+// and one would fail. Serialize them through a single promise chain.
 let submissionQueue: Promise<unknown> = Promise.resolve();
 
-export function withFacilitatorSubmissionLock<T>(fn: () => Promise<T>): Promise<T> {
+// Default deadline for a single critical section. Covers the 15 s poll
+// window plus RPC/KMS round trips; if a call inside the lock never settles
+// (stalled TCP connection to RPC or KMS), the queue must still move on
+// instead of wedging every later facilitator submission until restart.
+export const FACILITATOR_LOCK_TIMEOUT_MS = 90_000;
+
+export class FacilitatorLockTimeoutError extends Error {
+  readonly code = 'facilitator_lock_timeout';
+  constructor(timeoutMs: number) {
+    super(`facilitator submission lock timed out after ${timeoutMs}ms`);
+    this.name = 'FacilitatorLockTimeoutError';
+  }
+}
+
+export function withFacilitatorSubmissionLock<T>(
+  fn: () => Promise<T>,
+  timeoutMs: number = FACILITATOR_LOCK_TIMEOUT_MS,
+): Promise<T> {
   const run = submissionQueue.then(fn, fn);
-  submissionQueue = run.then(
-    () => undefined,
-    () => undefined,
-  );
-  return run;
+  // The queue advances on the raced promise, so a hung fn cannot block
+  // later submissions. The abandoned fn may still settle later; swallow
+  // its rejection so it doesn't surface as an unhandled rejection.
+  const raced = new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new FacilitatorLockTimeoutError(timeoutMs);
+      // eslint-disable-next-line no-console
+      console.error(`[facilitator] ${err.message}`);
+      void import('@sentry/node')
+        .then((Sentry) => Sentry.captureException(err))
+        .catch(() => undefined);
+      reject(err);
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    run.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      },
+    );
+  });
+  submissionQueue = raced.catch(() => undefined);
+  run.catch(() => undefined);
+  return raced;
 }

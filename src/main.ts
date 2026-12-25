@@ -10,14 +10,20 @@ import { AppModule } from './app.module';
 import { initSentry } from './observability/sentry';
 import { installProcessHandlers } from './observability/process-handlers';
 import { resolveTrustProxyHops } from './common/trust-proxy';
-import { assertSeparateHotKeys } from './common/facilitator-signer';
+import { assertKmsFacilitatorIsSeparateAtBoot, assertSeparateHotKeys } from './common/facilitator-signer';
 import { assertNetworkReady } from './common/stellar-network';
+import { assertPlatformFeeFloorValid } from './common/money-rules';
 import { buildCorsMiddleware } from './common/cors';
 
 async function bootstrap() {
   // Refuse to start if the facilitator, deployer, and fee keys overlap.
   assertSeparateHotKeys();
+  // Same check for the KMS-backed facilitator, which has no secret in env to
+  // compare — derive its address now so a collision fails at boot, not on the
+  // first settlement.
+  await assertKmsFacilitatorIsSeparateAtBoot();
   assertNetworkReady();
+  assertPlatformFeeFloorValid();
   initSentry();
   // After initSentry so Sentry's own handlers capture first; these add the
   // log line and the deliberate exit whether or not SENTRY_DSN is set.
@@ -27,6 +33,9 @@ async function bootstrap() {
   // back to Nest's plain console logger for just those first few lines.
   const app = await NestFactory.create(AppModule, { bufferLogs: true });
   app.useLogger(app.get(Logger));
+  // Turns SIGTERM/SIGINT into app.close(), which runs the OnApplicationShutdown
+  // hooks (cron stop, drain, pool.end) instead of killing in-flight work.
+  app.enableShutdownHooks();
   app.use(cookieParser());
   app.use(helmet());
   app.use(compression());

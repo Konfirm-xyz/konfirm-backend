@@ -1,7 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import { ConflictException, Injectable, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import { getEffectiveFeeBps } from '../common/effective-fee';
 import { owedFee, platformFeeFloor } from '../common/money-rules';
+import { isUuid } from '../common/numeric-validation';
 
 export interface CreateLinkInput {
   merchant_id: string;
@@ -12,6 +13,37 @@ export interface CreateLinkInput {
   max_uses?: number;
   expires_at?: string;
   idempotency_key?: string;
+}
+
+interface StoredLink {
+  amount_usdc: string | null;
+  currency: string;
+  description: string | null;
+  reusable: boolean;
+  max_uses: number | null;
+  expires_at: Date | null;
+}
+
+// Strips trailing fractional zeros so '5', '5.0' and '5.0000000' (how
+// Postgres returns numeric) compare equal.
+function normalizeDecimal(value: string | null | undefined): string | null {
+  if (value == null) return null;
+  return value.includes('.') ? value.replace(/\.?0+$/, '') : value;
+}
+
+// Compares a stored link with a create request, applying the same defaults
+// the INSERT applies so an omitted field matches the stored default.
+function sameRequest(stored: StoredLink, input: CreateLinkInput): boolean {
+  const storedExpiry = stored.expires_at ? new Date(stored.expires_at).getTime() : null;
+  const inputExpiry = input.expires_at ? Date.parse(input.expires_at) : null;
+  return (
+    normalizeDecimal(stored.amount_usdc) === normalizeDecimal(input.amount_usdc ?? null) &&
+    stored.currency === (input.currency ?? 'USDC') &&
+    (stored.description ?? null) === (input.description ?? null) &&
+    stored.reusable === (input.reusable ?? true) &&
+    (stored.max_uses ?? null) === (input.max_uses ?? null) &&
+    storedExpiry === inputExpiry
+  );
 }
 
 @Injectable()
@@ -35,21 +67,29 @@ export class LinksService {
     );
     if (rows.length > 0) return rows[0];
 
-    // The key was already used by this merchant: return the original link
-    // rather than a second one.
+    // The key was already used by this merchant. A retry of the same request
+    // returns the original link rather than a second one; a different request
+    // under a reused key is a client bug, so reject it instead of handing back
+    // a link the caller did not ask for.
     const existing = await pool.query(
       `SELECT id, merchant_id, amount_usdc, currency, description, reusable, max_uses, expires_at, active, created_at
        FROM links WHERE merchant_id = $1 AND idempotency_key = $2`,
       [input.merchant_id, input.idempotency_key],
     );
-    return existing.rows[0];
+    const row = existing.rows[0];
+    if (!sameRequest(row, input)) {
+      throw new ConflictException('idempotency_key reused with a different request');
+    }
+    return row;
   }
 
-  // Merchant-scoped by session, same shape as payments.service.ts's
-  // listForMerchant — newest first, no pagination params (mirrors that
-  // route's own fixed LIMIT rather than inventing admin-style limit/offset
-  // for a dashboard list that doesn't need it yet).
-  async listForMerchant(merchantId: string) {
+  // Merchant-scoped by session, newest first. Accepts limit (1–500,
+  // default 50) and offset for page-based access so merchants with more
+  // than 100 links can retrieve all of them (issue #366).
+  async listForMerchant(merchantId: string, limit = 50, offset = 0) {
+    const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(1, Math.trunc(limit)), 500) : 50;
+    const safeOffset =
+      Number.isFinite(offset) && Number.isSafeInteger(Math.trunc(offset)) ? Math.max(0, Math.trunc(offset)) : 0;
     const { rows } = await pool.query(
       `SELECT l.id, l.amount_usdc, l.currency, l.description, l.reusable, l.max_uses,
               l.expires_at, l.active, l.created_at,
@@ -59,8 +99,8 @@ export class LinksService {
        WHERE l.merchant_id = $1
        GROUP BY l.id
        ORDER BY l.created_at DESC
-       LIMIT 100`,
-      [merchantId],
+       LIMIT $2 OFFSET $3`,
+      [merchantId, safeLimit, safeOffset],
     );
     return rows;
   }
@@ -70,6 +110,7 @@ export class LinksService {
   // but belongs to someone else returns 404, not 403 — never confirms to
   // the caller that the id exists at all.
   async deactivate(id: string, merchantId: string) {
+    if (!isUuid(id)) throw new NotFoundException('link not found');
     const { rows } = await pool.query(
       `UPDATE links SET active = false
        WHERE id = $1 AND merchant_id = $2
@@ -84,6 +125,9 @@ export class LinksService {
   // merchant internals, matching the same principle the invoice public
   // projection enforced in the original design.
   async getPublic(id: string) {
+    // A non-UUID id would make Postgres throw on the uuid cast — a raw 500
+    // (and Sentry capture) for what is really just "no such link".
+    if (!isUuid(id)) throw new NotFoundException('link not found');
     const { rows } = await pool.query(
       `SELECT l.id, l.amount_usdc, l.currency, l.description, l.active, l.expires_at,
               m.id AS merchant_id, m.name AS merchant_name, m.stellar_base_address

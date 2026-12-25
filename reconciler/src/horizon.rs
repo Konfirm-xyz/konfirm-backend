@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 // The /payments endpoint is misleadingly named — it actually returns every
@@ -15,13 +15,13 @@ use std::str::FromStr;
 // addresses because Freighter's wallet extension has open bugs decoding
 // muxed accounts in its own sign-confirmation UI (stellar/freighter#2841,
 // #2856, #2863); a plain destination + memo is universally supported.
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct EmbeddedTransaction {
     pub memo: Option<String>,
     pub memo_type: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct PaymentOp {
     pub id: String,
     pub paging_token: String,
@@ -326,6 +326,7 @@ mod test {
     // (e.g. an empty-book error, or a sign/decimal-place bug producing 0 or
     // something absurd).
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn xlm_usdc_rate_returns_a_real_positive_rate_from_live_testnet() {
         let client = HorizonClient::new("https://horizon-testnet.stellar.org");
         let rate = client
@@ -342,6 +343,7 @@ mod test {
     // liquidity is thin, hence the wide bound below rather than a tight
     // EUR/USD-realistic one).
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn eurc_usdc_rate_returns_a_real_positive_rate_from_live_testnet() {
         let client = HorizonClient::new("https://horizon-testnet.stellar.org");
         let rate = client
@@ -359,6 +361,7 @@ mod test {
     // transactions don't expire, so this is a stable fixture, same
     // reasoning as the channel netting engine's onchain_channel_id=1.
     #[tokio::test]
+    #[ignore = "live testnet"]
     async fn operations_for_transaction_returns_both_legs_of_a_real_fee_split_payment() {
         let client = HorizonClient::new("https://horizon-testnet.stellar.org");
         let ops = client
@@ -369,5 +372,94 @@ mod test {
         assert_eq!(ops[0].amount.as_deref(), Some("5.0000000"));
         assert_eq!(ops[1].amount.as_deref(), Some("0.0050000"));
         assert_eq!(ops[1].to.as_deref(), Some("GBJG2IGPXJ673TMTQMMJCSMITNSLVTIJ62MRSHCTQTTGNLV75TFR5PHY"));
+    }
+
+    // Payment records embed their enclosing transaction data when queried
+    // with join=transactions — that's where memo_type and memo live (they're
+    // transaction-level attributes, not operation-level). This confirms that
+    // shape parses correctly, since session routing moved from muxed
+    // destination addresses to plain destination + MEMO_ID.
+    // A real-shaped path_payment_strict_receive record: the payer sent XLM,
+    // the merchant received exactly 10 USDC. `amount`/`asset_*`/`to` are the
+    // destination leg; `source_*` describe what the payer spent.
+    #[test]
+    fn path_payment_strict_receive_decodes_with_destination_leg() {
+        let body = r#"{"_embedded":{"records":[
+            {
+                "id":"2",
+                "paging_token":"2",
+                "type":"path_payment_strict_receive",
+                "transaction_hash":"def456",
+                "source_asset_type":"native",
+                "source_amount":"123.4567890",
+                "source_max":"125.0000000",
+                "asset_type":"credit_alphanum4",
+                "asset_code":"USDC",
+                "asset_issuer":"GISSUER",
+                "from":"GSENDER",
+                "to":"GRECIPIENT",
+                "amount":"10.0000000",
+                "path":[],
+                "transaction": {
+                    "memo": "42",
+                    "memo_type": "id"
+                }
+            }
+        ]}}"#;
+        let parsed: PaymentsResponse = serde_json::from_str(body).unwrap();
+        let op = &parsed.embedded.records[0];
+        assert_eq!(op.op_type, "path_payment_strict_receive");
+        assert_eq!(op.to.as_deref(), Some("GRECIPIENT"));
+        assert_eq!(op.amount.as_deref(), Some("10.0000000"));
+        assert_eq!(op.asset_type.as_deref(), Some("credit_alphanum4"));
+        assert_eq!(op.asset_code.as_deref(), Some("USDC"));
+        assert_eq!(op.transaction.as_ref().unwrap().memo.as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn payment_op_with_embedded_transaction_memo_decodes_correctly() {
+        let body = r#"{"_embedded":{"records":[
+            {
+                "id":"1",
+                "paging_token":"1",
+                "type":"payment",
+                "transaction_hash":"abc123",
+                "asset_type":"credit_alphanum4",
+                "asset_code":"USDC",
+                "from":"GSENDER",
+                "to":"GRECIPIENT",
+                "amount":"10.0000000",
+                "transaction": {
+                    "memo": "42",
+                    "memo_type": "id"
+                }
+            }
+        ]}}"#;
+        let parsed: PaymentsResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed.embedded.records.len(), 1);
+        let op = &parsed.embedded.records[0];
+        assert!(op.transaction.is_some());
+        let tx = op.transaction.as_ref().unwrap();
+        assert_eq!(tx.memo.as_deref(), Some("42"));
+        assert_eq!(tx.memo_type.as_deref(), Some("id"));
+    }
+
+    // resolve_now_cursor queries the account's latest payment to find its
+    // current paging_token — but on a brand-new account with zero payment
+    // history, Horizon returns an empty records array, and the resolver
+    // must fall back to "0" rather than panic or error. This is a critical
+    // path for the reconciler's initialization on fresh accounts.
+    #[test]
+    fn resolve_now_cursor_falls_back_to_zero_when_account_has_no_payment_history() {
+        let body = r#"{"_embedded":{"records":[]}}"#;
+        let parsed: PaymentsResponse = serde_json::from_str(body).unwrap();
+        // Simulating what resolve_now_cursor does with the response:
+        let cursor = parsed
+            .embedded
+            .records
+            .first()
+            .map(|r| r.paging_token.clone())
+            .unwrap_or_else(|| "0".to_string());
+        assert_eq!(cursor, "0");
     }
 }

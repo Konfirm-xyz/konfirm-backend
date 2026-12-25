@@ -1,16 +1,30 @@
-import { BadRequestException, PipeTransform } from '@nestjs/common';
-import { ZodSchema } from 'zod';
+import {
+  ArgumentMetadata,
+  BadRequestException,
+  Injectable,
+  PipeTransform,
+} from '@nestjs/common';
+import { ZodType } from 'zod';
 
-// Zod validation at every API boundary — the master-prompt invariant, not
-// class-validator decorator ceremony. One reusable pipe, one schema per
-// endpoint.
+/**
+ * Validates an incoming value against a Zod schema and returns the parsed
+ * (and coerced) result. Throws a 400 BadRequestException with a readable
+ * message when validation fails, so raw driver errors never surface as 500s.
+ */
+@Injectable()
 export class ZodValidationPipe implements PipeTransform {
-  constructor(private schema: ZodSchema) {}
+  constructor(private readonly schema: ZodType) {}
 
-  transform(value: unknown) {
+  transform(value: unknown, _metadata?: ArgumentMetadata): unknown {
     const result = this.schema.safeParse(value);
     if (!result.success) {
-      throw new BadRequestException(result.error.flatten());
+      const message = result.error.issues
+        .map((issue) => {
+          const path = issue.path.length ? `${issue.path.join('.')}: ` : '';
+          return `${path}${issue.message}`;
+        })
+        .join('; ');
+      throw new BadRequestException(message || 'invalid request');
     }
     return result.data;
   }
