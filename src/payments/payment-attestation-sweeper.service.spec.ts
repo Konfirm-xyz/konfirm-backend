@@ -1,7 +1,52 @@
-import { Account, MuxedAccount } from '@stellar/stellar-sdk';
-import { PaymentAttestationSweeperService, toBaseAccountAddress } from './payment-attestation-sweeper.service';
 import { PaymentAttestationService } from './payment-attestation.service';
+import { PaymentAttestationSweeperService, toBaseAccountAddress } from './payment-attestation-sweeper.service';
 import { pool } from '../db/pool';
+import { Mailer } from '../mail/mailer';
+import { Account, MuxedAccount } from '@stellar/stellar-sdk';
+
+jest.mock('../db/pool', () => ({ pool: { query: jest.fn(), connect: jest.fn() } }));
+
+describe('PaymentAttestationSweeperService.notifyConfirmed', () => {
+  const query = pool.query as unknown as jest.Mock;
+
+  function makeSweeper() {
+    const mailer = { send: jest.fn().mockResolvedValue(undefined) };
+    const sweeper = new PaymentAttestationSweeperService(
+      {} as PaymentAttestationService,
+      mailer as unknown as Mailer,
+    );
+    return { sweeper, mailer };
+  }
+
+  beforeEach(() => {
+    query.mockReset();
+  });
+
+  it('labels a converted (XLM) payment amount as USD, never the paid asset', async () => {
+    query.mockResolvedValueOnce({
+      rows: [{ email: 'merchant@example.com', amount_usdc: '2.8000000', asset_code: 'XLM', fx_rate_to_usd: '0.28' }],
+    });
+    const { sweeper, mailer } = makeSweeper();
+
+    await sweeper['notifyConfirmed']('pay-1');
+
+    expect(mailer.send).toHaveBeenCalledTimes(1);
+    const mail = mailer.send.mock.calls[0][0];
+    expect(mail.subject).toBe('Payment received — 2.8000000 USD');
+    expect(mail.subject).not.toContain('XLM');
+  });
+
+  it('keeps the asset code for a native USDC payment (no FX rate)', async () => {
+    query.mockResolvedValueOnce({
+      rows: [{ email: 'merchant@example.com', amount_usdc: '5.0000000', asset_code: 'USDC', fx_rate_to_usd: null }],
+    });
+    const { sweeper, mailer } = makeSweeper();
+
+    await sweeper['notifyConfirmed']('pay-2');
+
+    expect(mailer.send.mock.calls[0][0].subject).toBe('Payment received — 5.0000000 USDC');
+  });
+});
 
 // Unit tests for PaymentAttestationSweeperService's choice of attestation
 // address (issue #540). The attested address must be the one the payment was
@@ -9,7 +54,6 @@ import { pool } from '../db/pool';
 // payout address, which can change between payment and (retried) attestation.
 // Postgres and the on-chain attest() are mocked; the Stellar SDK is real.
 
-jest.mock('../db/pool', () => ({ pool: { query: jest.fn(), connect: jest.fn() } }));
 
 const PAID_TO_A = 'GBXBABMFZIJPTOFI6STUXA2FMEXDBB4URBD3VS5XDHKMFHGLJZ5WPQBB';
 const MERCHANT_NOW_B = 'GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL';
@@ -64,7 +108,7 @@ describe('PaymentAttestationSweeperService', () => {
   });
 
   it('reduces a muxed destination to its base G-address before attesting', async () => {
-    const muxed = new MuxedAccount(new Account(PAID_TO_A, '0'), '42').toString();
+    const muxed = new MuxedAccount(new Account(PAID_TO_A, '0'), '42').accountId();
     expect(muxed.startsWith('M')).toBe(true);
     dueRows = [dueRow(muxed)];
 
@@ -76,51 +120,5 @@ describe('PaymentAttestationSweeperService', () => {
 
   it('leaves a plain G-address unchanged', () => {
     expect(toBaseAccountAddress(PAID_TO_A)).toBe(PAID_TO_A);
-import { PaymentAttestationService } from './payment-attestation.service';
-import { PaymentAttestationSweeperService } from './payment-attestation-sweeper.service';
-import { pool } from '../db/pool';
-import { Mailer } from '../mail/mailer';
-
-jest.mock('../db/pool', () => ({ pool: { query: jest.fn(), connect: jest.fn() } }));
-
-describe('PaymentAttestationSweeperService.notifyConfirmed', () => {
-  const query = pool.query as unknown as jest.Mock;
-
-  function makeSweeper() {
-    const mailer = { send: jest.fn().mockResolvedValue(undefined) };
-    const sweeper = new PaymentAttestationSweeperService(
-      {} as PaymentAttestationService,
-      mailer as unknown as Mailer,
-    );
-    return { sweeper, mailer };
-  }
-
-  beforeEach(() => {
-    query.mockReset();
-  });
-
-  it('labels a converted (XLM) payment amount as USD, never the paid asset', async () => {
-    query.mockResolvedValueOnce({
-      rows: [{ email: 'merchant@example.com', amount_usdc: '2.8000000', asset_code: 'XLM', fx_rate_to_usd: '0.28' }],
-    });
-    const { sweeper, mailer } = makeSweeper();
-
-    await sweeper['notifyConfirmed']('pay-1');
-
-    expect(mailer.send).toHaveBeenCalledTimes(1);
-    const mail = mailer.send.mock.calls[0][0];
-    expect(mail.subject).toBe('Payment received — 2.8000000 USD');
-    expect(mail.subject).not.toContain('XLM');
-  });
-
-  it('keeps the asset code for a native USDC payment (no FX rate)', async () => {
-    query.mockResolvedValueOnce({
-      rows: [{ email: 'merchant@example.com', amount_usdc: '5.0000000', asset_code: 'USDC', fx_rate_to_usd: null }],
-    });
-    const { sweeper, mailer } = makeSweeper();
-
-    await sweeper['notifyConfirmed']('pay-2');
-
-    expect(mailer.send.mock.calls[0][0].subject).toBe('Payment received — 5.0000000 USDC');
   });
 });

@@ -48,7 +48,7 @@ describe('admin mutations write their audit row in the same transaction (#529)',
     const respond = (sql: string) => {
       failAudit(sql);
       if (sql.includes('SELECT value FROM reconciler_state')) return { rows: [{ value: '500' }] };
-      if (sql.includes('UPDATE reconciler_state')) return { rows: [{ value: '100', updated_at: new Date() }] };
+      if (sql.includes('INSERT INTO reconciler_state')) return { rows: [{ value: '100', updated_at: new Date() }] };
       return { rows: [] };
     };
 
@@ -58,7 +58,7 @@ describe('admin mutations write their audit row in the same transaction (#529)',
       const audit = (c: PoolClient, r: { previous: string }) =>
         actions.log('admin-1', 'reconciler.rewind', 'reconciler_cursor', 'cursor', { previous: r.previous }, c);
 
-      await expect(new AdminReconcilerService().rewind('100', audit)).rejects.toThrow('audit insert failed');
+      await expect(new AdminReconcilerService().rewind('m-1', '100', audit)).rejects.toThrow('audit insert failed');
 
       expect(client.statements).toContain('ROLLBACK');
       expect(client.statements).not.toContain('COMMIT');
@@ -69,14 +69,14 @@ describe('admin mutations write their audit row in the same transaction (#529)',
     it('commits the cursor move and the audit row together on success', async () => {
       const client = fakeClient((sql) => {
         if (sql.includes('SELECT value FROM reconciler_state')) return { rows: [{ value: '500' }] };
-        if (sql.includes('UPDATE reconciler_state')) return { rows: [{ value: '100', updated_at: new Date() }] };
+        if (sql.includes('INSERT INTO reconciler_state')) return { rows: [{ value: '100', updated_at: new Date() }] };
         return { rows: [] };
       });
       (pool.connect as jest.Mock).mockResolvedValue(client);
       const audit = (c: PoolClient, r: { previous: string }) =>
         actions.log('admin-1', 'reconciler.rewind', 'reconciler_cursor', 'cursor', { previous: r.previous }, c);
 
-      const result = await new AdminReconcilerService().rewind('100', audit);
+      const result = await new AdminReconcilerService().rewind('m-1', '100', audit);
 
       expect(result.previous).toBe('500');
       expect(client.statements).toContain('COMMIT');
@@ -164,7 +164,7 @@ describe('admin mutations write their audit row in the same transaction (#529)',
       const audit = (c: PoolClient) =>
         actions.log('admin-1', 'payment.set-status.voided', 'payment', 'p1', { previous: 'held' }, c);
 
-      await expect(new AdminPaymentsService({} as never).setStatus('p1', 'voided', audit)).rejects.toThrow(
+      await expect(new AdminPaymentsService({} as never, {} as never).setStatus('p1', 'voided', audit)).rejects.toThrow(
         'audit insert failed',
       );
 

@@ -43,11 +43,11 @@ describe('scrubEvent', () => {
     const result = scrubEvent(
       event({
         contexts: {
-          os: { name: 'Linux', version: '6.1' },
+          os: { name: 'Linux', code: 'x86_64' },
         },
       }),
     );
-    expect(result.contexts?.['os']).toEqual({ name: 'Linux', version: '6.1' });
+    expect(result.contexts?.['os']).toEqual({ name: 'Linux', code: 'x86_64' });
   });
 
   it('handles undefined extra and contexts gracefully', () => {
@@ -56,22 +56,6 @@ describe('scrubEvent', () => {
     expect(result.contexts).toBeUndefined();
   });
 
-  it('strips event.request.query_string and redacts token in event.request.url', () => {
-    const result = scrubEvent(
-      event({
-        request: {
-          url: 'https://api.konfirm.xyz/withdrawals/status?token=secret-jwt&id=tx-1',
-          query_string: 'token=secret-jwt&id=tx-1',
-          headers: { 'x-anchor-token': 'secret-jwt', 'content-type': 'application/json' },
-        },
-      }),
-    );
-
-    expect(result.request?.query_string).toBeUndefined();
-    expect(result.request?.url).toBe('https://api.konfirm.xyz/withdrawals/status?token=[redacted]&id=tx-1');
-    expect(result.request?.url).not.toContain('secret-jwt');
-    expect(result.request?.headers?.['x-anchor-token']).toBe('[redacted]');
-    expect(result.request?.headers?.['content-type']).toBe('application/json');
   it('strips the query string from request.url and redacts query values', () => {
     const result = scrubEvent(
       event({
@@ -83,12 +67,13 @@ describe('scrubEvent', () => {
       }),
     );
     expect(result.request?.url).toBe('https://api.example.com/auth/confirm-email');
-    expect(result.request?.query_string).toBe('token=[Redacted]&ref=[Redacted]');
+    // query_string is dropped outright (stricter than redacting values).
+    expect(result.request?.query_string).toBeUndefined();
     expect(result.request?.method).toBe('GET');
     expect(JSON.stringify(result.request)).not.toContain('eyJhbGciOi');
   });
 
-  it('redacts object-form query_string values', () => {
+  it('drops object-form query_string', () => {
     const result = scrubEvent(
       event({
         request: {
@@ -97,7 +82,7 @@ describe('scrubEvent', () => {
         },
       }),
     );
-    expect(result.request?.query_string).toEqual({ token: '[Redacted]' });
+    expect(result.request?.query_string).toBeUndefined();
   });
 
   it('drops cookies and authorization/cookie headers from request', () => {
@@ -149,5 +134,25 @@ describe('scrubBreadcrumb', () => {
       data: { url: 'https://x.test/?token=kept' },
     } as Breadcrumb;
     expect(scrubBreadcrumb(crumb).data).toEqual({ url: 'https://x.test/?token=kept' });
+  });
+});
+
+describe('scrubEvent anchor token handling', () => {
+  it('strips event.request.query_string and redacts token in event.request.url', () => {
+    const result = scrubEvent(
+      event({
+        request: {
+          url: 'https://api.konfirm.xyz/withdrawals/status?token=secret-jwt&id=tx-1',
+          query_string: 'token=secret-jwt&id=tx-1',
+          headers: { 'x-anchor-token': 'secret-jwt', 'content-type': 'application/json' },
+        },
+      }),
+    );
+
+    expect(result.request?.query_string).toBeUndefined();
+    expect(result.request?.url).toBe('https://api.konfirm.xyz/withdrawals/status');
+    expect(result.request?.url).not.toContain('secret-jwt');
+    expect(result.request?.headers?.['x-anchor-token']).toBe('[redacted]');
+    expect(result.request?.headers?.['content-type']).toBe('application/json');
   });
 });
