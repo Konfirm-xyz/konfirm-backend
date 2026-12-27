@@ -91,7 +91,6 @@ export class AdminPaymentsService {
           [id, status],
         );
       }
-      return { payment, previous: previous as string };
       return result;
     } catch (err) {
       await client.query('ROLLBACK');
