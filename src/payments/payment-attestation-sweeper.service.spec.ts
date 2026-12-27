@@ -122,3 +122,21 @@ describe('PaymentAttestationSweeperService', () => {
     expect(toBaseAccountAddress(PAID_TO_A)).toBe(PAID_TO_A);
   });
 });
+
+// #459: a failed attempt must release its claim, otherwise the row sits out
+// the full CLAIM_STALE_AFTER window instead of retrying at its backoff time.
+describe('PaymentAttestationSweeperService.recordFailure', () => {
+  it('clears attestation_claimed_at along with the backoff fields', async () => {
+    const query = pool.query as unknown as jest.Mock;
+    query.mockReset();
+    query.mockResolvedValue({ rows: [] });
+    const sweeper = new PaymentAttestationSweeperService({} as PaymentAttestationService, {} as Mailer);
+
+    await sweeper['recordFailure']({ id: 'p1', attestation_failure_count: 0 } as never, 'rpc timeout');
+
+    const [sql, params] = query.mock.calls[0];
+    expect(sql).toContain('attestation_claimed_at = NULL');
+    expect(params[0]).toBe('p1');
+    expect(params[1]).toBe(1);
+  });
+});

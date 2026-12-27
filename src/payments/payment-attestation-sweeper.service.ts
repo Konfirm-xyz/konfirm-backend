@@ -245,7 +245,8 @@ export class PaymentAttestationSweeperService {
         `UPDATE payments
          SET attestation_failure_count = $2, attestation_last_error = $3,
              attestation_last_attempt_at = NOW(),
-             attestation_next_attempt_at = NOW() + ($4 * INTERVAL '1 millisecond')
+             attestation_next_attempt_at = NOW() + ($4 * INTERVAL '1 millisecond'),
+             attestation_claimed_at = NULL
          WHERE id = $1 AND attested_at IS NULL`,
         [row.id, failures, errorReason ?? null, delayMs],
       );
