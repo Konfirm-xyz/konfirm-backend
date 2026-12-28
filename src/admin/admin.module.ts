@@ -29,9 +29,10 @@ import { AdminBazaarService } from './admin-bazaar.service';
 import { AdminTeamService } from './admin-team.service';
 import { AdminAdminsService } from './admin-admins.service';
 import { WebhooksModule } from '../webhooks/webhooks.module';
+import { X402Module } from '../x402/x402.module';
 
 @Module({
-  imports: [AdminAuthModule, AuthModule, WithdrawalsModule, FacilitatorModule, WebhooksModule],
+  imports: [AdminAuthModule, AuthModule, WithdrawalsModule, FacilitatorModule, WebhooksModule, X402Module],
   controllers: [AdminController, AdminTreasurySettlementsController],
   providers: [
     AdminTreasurySettlementsService,
