@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, Post, Query, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Post, Query, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
@@ -9,6 +9,8 @@ import { TestnetFaucetGuard } from './testnet-faucet.guard';
 import { zodBody } from '../common/zod-to-openapi';
 
 const tokenSchema = z.object({ transaction: z.string().min(1) });
+// A signed transaction envelope (base64 XDR). Bounded: a one-op payment is ~300 bytes.
+const submitTxSchema = z.object({ transaction: z.string().min(1).max(8192).regex(/^[A-Za-z0-9+/=]+$/) });
 const startSchema = z.object({
   currency: z.enum(['XLM', 'USDC']),
   token: z.string().min(1),
@@ -116,5 +118,23 @@ export class DepositsController {
   @ApiResponse({ status: 404, description: 'Faucet not enabled.' })
   prepareTransfer(@Body(new ZodValidationPipe(transferSchema)) body: z.infer<typeof transferSchema>) {
     return this.deposits.prepareTransferPayment(body.from, body.to, body.currency, body.amount);
+  }
+
+  @Post('submit-tx')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 5, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Submit a signed testnet transfer',
+    description:
+      'Relays the wallet-signed transaction from /deposits/transfer-payment to Horizon. Only the exact ' +
+      'transaction the server prepared (same hash) is accepted, once, before it expires. Testnet-only.',
+  })
+  @ApiBody(zodBody(submitTxSchema, 'Submit signed transaction'))
+  @ApiResponse({ status: 200, description: '{ hash, ledger }' })
+  @ApiResponse({ status: 400, description: 'Not the prepared transaction, unsigned, expired, or rejected by the network.' })
+  @ApiResponse({ status: 404, description: 'Faucet not enabled.' })
+  @ApiResponse({ status: 409, description: 'Already submitted.' })
+  submitTx(@Body(new ZodValidationPipe(submitTxSchema)) body: z.infer<typeof submitTxSchema>) {
+    return this.deposits.submitTransferTx(body.transaction);
   }
 }

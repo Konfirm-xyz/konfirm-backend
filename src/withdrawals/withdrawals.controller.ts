@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Get, Headers, Logger, Post, Query, Req, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Logger, Post, Query, Req, UseGuards } from '@nestjs/common';
 import { ApiBody, ApiCookieAuth, ApiHeader, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import { z } from 'zod';
@@ -9,6 +9,8 @@ import { WithdrawalsService } from './withdrawals.service';
 import { zodBody } from '../common/zod-to-openapi';
 
 const tokenSchema = z.object({ transaction: z.string().min(1) });
+// A signed transaction envelope (base64 XDR). Bounded: a one-op payment is ~300 bytes.
+const submitTxSchema = z.object({ transaction: z.string().min(1).max(8192).regex(/^[A-Za-z0-9+/=]+$/) });
 const startSchema = z.object({ currency: z.enum(['XLM', 'USDC']), token: z.string().min(1) });
 const prepareSchema = z.object({
   currency: z.enum(['XLM', 'USDC']),
@@ -143,6 +145,25 @@ export class WithdrawalsController {
   ) {
     const address = this.requireStellarAddress(req);
     const txn = await this.withdrawals.getStatus(body.token, body.id);
-    return this.withdrawals.prepareWithdrawalTx(address, body.currency, txn);
+    return this.withdrawals.prepareWithdrawalTx(address, body.currency, txn, req.merchant.id);
+  }
+
+  @Post('submit-tx')
+  @HttpCode(200)
+  @Throttle({ default: { limit: 10, ttl: 60_000 } })
+  @ApiOperation({
+    summary: 'Submit the signed cash-out payment',
+    description:
+      'Relays the merchant-signed transaction from /withdrawals/prepare-payment to Horizon. Only the exact ' +
+      'transaction the server prepared for this merchant (same hash) is accepted, once, before it expires.',
+  })
+  @ApiBody(zodBody(submitTxSchema, 'Submit signed transaction'))
+  @ApiResponse({ status: 200, description: '{ hash, ledger }' })
+  @ApiResponse({ status: 400, description: 'Not the prepared transaction, unsigned, expired, or rejected by the network.' })
+  @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 409, description: 'Already submitted.' })
+  submitTx(@Body(new ZodValidationPipe(submitTxSchema)) body: z.infer<typeof submitTxSchema>, @Req() req: AuthedRequest) {
+    this.requireStellarAddress(req);
+    return this.withdrawals.submitWithdrawalTx(body.transaction, req.merchant.id);
   }
 }

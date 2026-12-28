@@ -5,6 +5,7 @@ import { withRetry } from '../common/retry';
 import { AnchorClient } from '../common/anchor-client';
 import { startInteractiveOnce } from '../common/anchor-start-dedup';
 import { ANCHOR_AUTH_URL, ANCHOR_TRANSFER_SERVER, HORIZON_URL, NETWORK_PASSPHRASE } from '../common/stellar-network';
+import { recordPreparedTx, submitPreparedTx } from '../common/prepared-tx';
 
 interface WithdrawTransaction {
   status: string;
@@ -119,7 +120,12 @@ export class WithdrawalsService {
   // hands back exactly where to send funds (account + memo) and how much.
   // Konfirm builds that payment the same way checkout builds one — for the
   // merchant's own wallet to sign. No new custody model here either.
-  async prepareWithdrawalTx(account: string, currency: string, txn: WithdrawTransaction | undefined) {
+  async prepareWithdrawalTx(
+    account: string,
+    currency: string,
+    txn: WithdrawTransaction | undefined,
+    merchantId: string | null = null,
+  ) {
     // `txn` is undefined when the anchor's 200 response has no `transaction` field.
     if (!txn) {
       throw new BadRequestException('the cash-out partner has not confirmed transfer details yet');
@@ -156,6 +162,13 @@ export class WithdrawalsService {
       .setTimeout(60)
       .build();
 
+    // Recorded so submit-tx relays exactly this transaction and nothing else.
+    await recordPreparedTx('withdrawal', tx, merchantId);
     return { xdr: tx.toXDR(), network_passphrase: NETWORK_PASSPHRASE };
+  }
+
+  // Relays the merchant-signed cash-out payment built by prepareWithdrawalTx.
+  submitWithdrawalTx(signedXdr: string, merchantId: string) {
+    return submitPreparedTx('withdrawal', signedXdr, merchantId, this.horizon);
   }
 }
