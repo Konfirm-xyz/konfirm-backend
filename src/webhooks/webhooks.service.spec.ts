@@ -1,11 +1,18 @@
-import { NotFoundException } from '@nestjs/common';
+import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { pool } from '../db/pool';
 import { signWebhookPayload, verifyWebhookSignature, WebhooksService } from './webhooks.service';
+import { assertPublicUrl, safePost, UnsafeUrlError } from '../common/ssrf-guard';
+
+jest.mock('../common/ssrf-guard', () => ({
+  ...jest.requireActual('../common/ssrf-guard'),
+  assertPublicUrl: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+  safePost: jest.fn(),
+}));
+const mockedPost = safePost as jest.MockedFunction<typeof safePost>;
 
 describe('WebhooksService', () => {
   let service: WebhooksService;
   let querySpy: jest.SpyInstance;
-  const originalFetch = global.fetch;
 
   beforeEach(() => {
     service = new WebhooksService();
@@ -14,7 +21,6 @@ describe('WebhooksService', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
-    global.fetch = originalFetch;
   });
 
   describe('verifyWebhookSignature', () => {
@@ -207,8 +213,8 @@ describe('WebhooksService', () => {
       secret: 's'.repeat(64),
     };
 
-    it('marks delivery as delivered when fetch returns 200', async () => {
-      global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 }) as unknown as typeof fetch;
+    it('marks delivery as delivered when the endpoint returns 200', async () => {
+      mockedPost.mockReset().mockResolvedValue({ status: 200 });
       querySpy
         .mockResolvedValueOnce({ rows: [dueRow] }) // select due
         .mockResolvedValueOnce({ rowCount: 1, rows: [{ attempts: 1 }] }) // claim
@@ -216,13 +222,13 @@ describe('WebhooksService', () => {
 
       await service.deliverDue();
 
-      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(mockedPost).toHaveBeenCalledTimes(1);
       const [updateSql] = querySpy.mock.calls[2];
       expect(updateSql).toContain("status = 'delivered'");
     });
 
     it('schedules backoff from BACKOFF_SECONDS on failure before max attempts', async () => {
-      global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 500 }) as unknown as typeof fetch;
+      mockedPost.mockReset().mockResolvedValue({ status: 500 });
       querySpy
         .mockResolvedValueOnce({ rows: [dueRow] })
         .mockResolvedValueOnce({ rowCount: 1, rows: [{ attempts: 2 }] })
@@ -237,7 +243,7 @@ describe('WebhooksService', () => {
     });
 
     it('marks delivery as failed on the 5th failure', async () => {
-      global.fetch = jest.fn().mockRejectedValue(new Error('network down')) as unknown as typeof fetch;
+      mockedPost.mockReset().mockRejectedValue(new Error('network down'));
       querySpy
         .mockResolvedValueOnce({ rows: [{ ...dueRow, attempts: 4 }] })
         .mockResolvedValueOnce({ rowCount: 1, rows: [{ attempts: 5 }] })
@@ -251,14 +257,14 @@ describe('WebhooksService', () => {
     });
 
     it('skips row when claim returns rowCount 0', async () => {
-      global.fetch = jest.fn() as unknown as typeof fetch;
+      mockedPost.mockReset();
       querySpy
         .mockResolvedValueOnce({ rows: [dueRow] })
         .mockResolvedValueOnce({ rowCount: 0, rows: [] });
 
       await service.deliverDue();
 
-      expect(global.fetch).not.toHaveBeenCalled();
+      expect(mockedPost).not.toHaveBeenCalled();
       expect(querySpy).toHaveBeenCalledTimes(2);
     });
   });
@@ -373,5 +379,45 @@ describe('WebhooksService lifecycle of pending deliveries', () => {
 
     expect(queries.some((q) => q.text === 'ROLLBACK')).toBe(true);
     expect(queries.some((q) => q.text.includes('UPDATE webhook_deliveries'))).toBe(false);
+  });
+});
+
+describe('WebhooksService outbound address safety', () => {
+  const mockedAssert = assertPublicUrl as jest.MockedFunction<typeof assertPublicUrl>;
+  afterEach(() => jest.restoreAllMocks());
+
+  it('refuses to save a url whose host is not public, without touching the DB', async () => {
+    mockedAssert.mockRejectedValueOnce(new UnsafeUrlError('url must be a public https endpoint'));
+    const connect = jest.spyOn(pool, 'connect');
+    await expect(new WebhooksService().upsert('m-1', { url: 'https://internal.example/' })).rejects.toBeInstanceOf(
+      BadRequestException,
+    );
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('treats a redirect response as a failed delivery (not delivered)', async () => {
+    mockedPost.mockReset().mockResolvedValue({ status: 302 });
+    const querySpy = jest
+      .spyOn(pool, 'query')
+      .mockResolvedValueOnce({ rows: [{ id: 'd', merchant_id: 'm', event: 'payment.paid', payload: {}, attempts: 0, url: 'https://e.example/', secret: 's' }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ attempts: 1 }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] } as never);
+    await new WebhooksService().deliverDue();
+    const [sql, params] = querySpy.mock.calls[2] as unknown as [string, unknown[]];
+    expect(sql).not.toContain("'delivered'");
+    expect(params[1]).toBe('pending');
+    expect(String(params[2])).toContain('302');
+  });
+
+  it('records a refused address at delivery time as a failure', async () => {
+    mockedPost.mockReset().mockRejectedValue(new UnsafeUrlError('url must be a public https endpoint'));
+    const querySpy = jest
+      .spyOn(pool, 'query')
+      .mockResolvedValueOnce({ rows: [{ id: 'd', merchant_id: 'm', event: 'payment.paid', payload: {}, attempts: 0, url: 'https://e.example/', secret: 's' }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [{ attempts: 1 }] } as never)
+      .mockResolvedValueOnce({ rowCount: 1, rows: [] } as never);
+    await new WebhooksService().deliverDue();
+    const [, params] = querySpy.mock.calls[2] as unknown as [string, unknown[]];
+    expect(String(params[2])).toContain('public');
   });
 });

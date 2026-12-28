@@ -1,7 +1,8 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { PoolClient } from 'pg';
 import { pool } from '../db/pool';
+import { assertPublicUrl, safePost, UnsafeUrlError } from '../common/ssrf-guard';
 
 // Merchant-configurable webhooks (issue #248).
 //
@@ -78,6 +79,15 @@ export class WebhooksService {
     const explicitOrRotatedSecret =
       input.secret ?? (input.rotate_secret ? randomBytes(32).toString('hex') : null);
     const insertSecret = explicitOrRotatedSecret ?? randomBytes(32).toString('hex');
+    // Resolve now so a merchant pointing at a private or unresolvable host
+    // gets a clear error at configure time. Delivery re-checks at connect
+    // time (DNS can change after this).
+    try {
+      await assertPublicUrl(input.url);
+    } catch (err) {
+      if (err instanceof UnsafeUrlError) throw new BadRequestException(err.message);
+      throw err;
+    }
     const client = await pool.connect();
     try {
       await client.query('BEGIN');
@@ -284,9 +294,11 @@ export class WebhooksService {
     const timestamp = Math.floor(Date.now() / 1000);
     const signature = createHmac('sha256', secret).update(`${timestamp}.${body}`).digest('hex');
 
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
+    // safePost pins the connection to an address that passed the public-IP
+    // check and never follows redirects: any non-2xx (including 3xx) fails.
+    const res = await safePost(
+      url,
+      {
         'content-type': 'application/json',
         'user-agent': 'konfirm-webhooks/1',
         'x-konfirm-event': event,
@@ -294,9 +306,9 @@ export class WebhooksService {
         'x-konfirm-signature': `t=${timestamp},v1=${signature}`,
       },
       body,
-      signal: AbortSignal.timeout(DELIVERY_TIMEOUT_MS),
-    });
-    if (!res.ok) throw new Error(`endpoint returned ${res.status}`);
+      DELIVERY_TIMEOUT_MS,
+    );
+    if (res.status < 200 || res.status >= 300) throw new Error(`endpoint returned ${res.status}`);
   }
 }
 

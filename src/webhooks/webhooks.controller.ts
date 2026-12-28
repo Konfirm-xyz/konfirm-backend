@@ -5,26 +5,24 @@ import { ZodValidationPipe } from '../zod-validation.pipe';
 import { AuthedRequest, AuthGuard } from '../auth/auth.guard';
 import { zodBody } from '../common/zod-to-openapi';
 import { WebhooksService } from './webhooks.service';
+import { assertAccountOwner } from '../auth/auth.service';
+import { checkWebhookUrlSyntax } from '../common/ssrf-guard';
 
 // https only: a webhook body carries payment amounts and payer addresses, and
 // the HMAC secret is replayed on every delivery — over plain http both are
-// readable by anyone on the path. http is allowed only for localhost so a
-// merchant can develop against a local receiver.
+// readable by anyone on the path. Private, loopback and metadata addresses
+// are refused (the server must not be usable to reach its own network);
+// localhost is allowed only in development/test so a merchant can develop
+// against a local receiver.
 export const webhookUrlSchema = z
   .string()
   .trim()
   .max(2048)
   .url()
-  .refine((value) => {
-    let parsed: URL;
-    try {
-      parsed = new URL(value);
-    } catch {
-      return false;
-    }
-    if (parsed.protocol === 'https:') return true;
-    return parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname);
-  }, 'url must be https (http is allowed only for localhost)');
+  .superRefine((value, ctx) => {
+    const problem = checkWebhookUrlSyntax(value);
+    if (problem) ctx.addIssue({ code: z.ZodIssueCode.custom, message: problem });
+  });
 
 const configureWebhookSchema = z.object({
   url: webhookUrlSchema,
@@ -48,7 +46,11 @@ export class WebhooksController {
   })
   @ApiResponse({ status: 200, description: 'Webhook configuration or null.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 403, description: 'Team members other than the owner cannot manage webhooks.' })
   get(@Req() req: AuthedRequest) {
+    // Webhook config controls where payment data and the signing secret go:
+    // account-owner only, not staff.
+    assertAccountOwner(req.merchant);
     return this.webhooks.get(req.merchant.id);
   }
 
@@ -68,10 +70,12 @@ export class WebhooksController {
   @ApiResponse({ status: 200, description: 'Saved configuration, including the signing secret.' })
   @ApiResponse({ status: 400, description: 'Invalid request body.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 403, description: 'Team members other than the owner cannot manage webhooks.' })
   configure(
     @Body(new ZodValidationPipe(configureWebhookSchema)) body: z.infer<typeof configureWebhookSchema>,
     @Req() req: AuthedRequest,
   ) {
+    assertAccountOwner(req.merchant);
     return this.webhooks.upsert(req.merchant.id, body);
   }
 
@@ -85,8 +89,10 @@ export class WebhooksController {
   })
   @ApiResponse({ status: 200, description: 'Updated configuration with the new signing secret.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 403, description: 'Team members other than the owner cannot manage webhooks.' })
   @ApiResponse({ status: 404, description: 'No webhook configured.' })
   rotateSecret(@Req() req: AuthedRequest) {
+    assertAccountOwner(req.merchant);
     return this.webhooks.rotateSecret(req.merchant.id);
   }
 
@@ -96,8 +102,10 @@ export class WebhooksController {
   @ApiOperation({ summary: 'Remove the webhook endpoint', description: 'Stops all future deliveries.' })
   @ApiResponse({ status: 200, description: 'Removed. Returns { ok: true }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
+  @ApiResponse({ status: 403, description: 'Team members other than the owner cannot manage webhooks.' })
   @ApiResponse({ status: 404, description: 'No webhook configured.' })
   async remove(@Req() req: AuthedRequest) {
+    assertAccountOwner(req.merchant);
     await this.webhooks.remove(req.merchant.id);
     return { ok: true };
   }

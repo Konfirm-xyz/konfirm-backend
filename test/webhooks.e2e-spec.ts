@@ -7,6 +7,14 @@ import { AdminPaymentsService } from '../src/admin/admin-payments.service';
 import { WebhooksModule } from '../src/webhooks/webhooks.module';
 import { WebhooksService } from '../src/webhooks/webhooks.service';
 import { WebhookDeliverySweeperService } from '../src/webhooks/webhook-delivery-sweeper.service';
+import { safePost } from '../src/common/ssrf-guard';
+
+jest.mock('../src/common/ssrf-guard', () => ({
+  ...jest.requireActual('../src/common/ssrf-guard'),
+  assertPublicUrl: jest.fn(async () => [{ address: '93.184.216.34', family: 4 }]),
+  safePost: jest.fn(),
+}));
+const mockedPost = safePost as jest.MockedFunction<typeof safePost>;
 
 describe('Webhooks end-to-end delivery producer (real Postgres)', () => {
   let app: INestApplication;
@@ -17,7 +25,6 @@ describe('Webhooks end-to-end delivery producer (real Postgres)', () => {
   const stamp = Date.now();
   let merchantId: string;
   const paymentIds: string[] = [];
-  const originalFetch = global.fetch;
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -47,7 +54,6 @@ describe('Webhooks end-to-end delivery producer (real Postgres)', () => {
   });
 
   afterEach(async () => {
-    global.fetch = originalFetch;
     if (merchantId) {
       await pool.query('DELETE FROM webhook_deliveries WHERE merchant_id = $1', [merchantId]);
     }
@@ -82,7 +88,7 @@ describe('Webhooks end-to-end delivery producer (real Postgres)', () => {
 
   it('enqueues and delivers a reconciler-written paid payment without duplicates on re-run', async () => {
     const paymentId = await insertPayment('paid');
-    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 200 }) as unknown as typeof fetch;
+    mockedPost.mockReset().mockResolvedValue({ status: 200 });
 
     await sweeper.sweep();
     await webhooks.enqueuePendingPaymentEvents();
@@ -92,7 +98,7 @@ describe('Webhooks end-to-end delivery producer (real Postgres)', () => {
       [paymentId],
     );
     expect(rows).toEqual([{ event: 'payment.paid', status: 'delivered' }]);
-    expect(global.fetch).toHaveBeenCalledTimes(1);
+    expect(mockedPost).toHaveBeenCalledTimes(1);
   });
 
   it('enqueues exactly one delivery on admin status change to held/disputed', async () => {
