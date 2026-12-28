@@ -15,5 +15,10 @@
   "034_payment_voided": "053_payment_voided",
   "034_x402_settlements_updated_at": "054_x402_settlements_updated_at",
   "035_fee_settlements_failed_idx_and_spend_check": "055_fee_settlements_failed_idx_and_spend_check",
-  "035_fk_indexes": "056_fk_indexes"
+  "035_fk_indexes": "056_fk_indexes",
+  "040_payments_muxed_id_nullable": "057_payments_muxed_id_nullable",
+  "040_member_invites_revoked_at": "058_member_invites_revoked_at",
+  "040_webhook_outbox": "059_webhook_outbox",
+  "040_payments_void_checked_at": "060_payments_void_checked_at",
+  "045_treasury_settlement_builds_submitting": "061_treasury_settlement_builds_submitting"
 }

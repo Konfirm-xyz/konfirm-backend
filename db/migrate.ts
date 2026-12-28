@@ -33,7 +33,43 @@ export function checksumOf(sql: string): string {
   return createHash('sha256').update(sql, 'utf8').digest('hex');
 }
 
-async function ensureTrackingTable(db: Pool): Promise<void> {
+// Old → new names for migrations renumbered to clear a duplicate prefix. The
+// file content is unchanged, so a renamed row's recorded checksum still matches
+// (docs/RUNBOOK.md "Renumbering a migration whose prefix collides").
+const RENAMES_FILE = join(__dirname, 'migration-renames.json');
+
+export function loadMigrationRenames(file: string = RENAMES_FILE): Record<string, string> {
+  return existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {};
+}
+
+// Re-keys tracking rows written under an old name, so an already-applied
+// migration isn't seen as pending. Idempotent: once renamed, the old name no
+// longer matches any row.
+async function applyMigrationRenames(db: Pool, renames: Record<string, string>): Promise<void> {
+  for (const [oldName, newName] of Object.entries(renames)) {
+    await db.query('UPDATE schema_migrations SET name = $2 WHERE name = $1', [oldName, newName]);
+  }
+}
+
+// Pairs of migrations that are byte-identical copies of each other (the same
+// change landed twice under different names). A database can only ever have
+// run one of them — the second would fail on "already exists". When one is
+// applied, the other is recorded as applied without running its SQL, and
+// reverting it only removes its tracking row, so it can never undo the
+// change its partner made. Symmetric: list each pair once.
+const EQUIVALENTS_FILE = join(__dirname, 'migration-equivalents.json');
+
+export function loadMigrationEquivalents(file: string = EQUIVALENTS_FILE): Map<string, string> {
+  const pairs = existsSync(file) ? (JSON.parse(readFileSync(file, 'utf8')) as Record<string, string>) : {};
+  const map = new Map<string, string>();
+  for (const [a, b] of Object.entries(pairs)) {
+    map.set(a, b);
+    map.set(b, a);
+  }
+  return map;
+}
+
+async function ensureTrackingTable(db: Pool = pool, renames: Record<string, string> = loadMigrationRenames()): Promise<void> {
   await db.query(`
     CREATE TABLE IF NOT EXISTS schema_migrations (
       name TEXT PRIMARY KEY,
@@ -43,6 +79,7 @@ async function ensureTrackingTable(db: Pool): Promise<void> {
   // Existing installs predate the checksum column; add it in place. Rows
   // applied before this change have NULL and are backfilled on the next `up`.
   await db.query('ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT');
+  await applyMigrationRenames(db, renames);
 }
 
 // Fails loudly, before applying anything, when an already-applied migration
@@ -165,7 +202,11 @@ export async function applyMigrationSql(db: Pool, sql: string, trackingQuery: st
   }
 }
 
-export async function up(db: Pool = pool, dir: string = MIGRATIONS_DIR): Promise<void> {
+export async function up(
+  db: Pool = pool,
+  dir: string = MIGRATIONS_DIR,
+  equivalents: Map<string, string> = loadMigrationEquivalents(),
+): Promise<void> {
   assertDownMigrationsExist(dir);
   await ensureTrackingTable(db);
   await verifyAppliedChecksums(db, dir);
@@ -180,9 +221,21 @@ export async function up(db: Pool = pool, dir: string = MIGRATIONS_DIR): Promise
 
   for (const file of pending) {
     const name = file.replace(/\.up\.sql$/, '');
-    console.log(`applying ${name}...`);
     const sql = readFileSync(join(dir, file), 'utf8');
+    const partner = equivalents.get(name);
+    if (partner !== undefined && applied.has(partner)) {
+      const partnerFile = join(dir, `${partner}.up.sql`);
+      if (!existsSync(partnerFile) || checksumOf(readFileSync(partnerFile, 'utf8')) !== checksumOf(sql)) {
+        throw new Error(`${name} is listed as equivalent to ${partner} but their .up.sql files differ — refusing to skip it`);
+      }
+      console.log(`recording ${name} as applied (identical to already-applied ${partner}; SQL not run)`);
+      await db.query('INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [name, checksumOf(sql)]);
+      applied.add(name);
+      continue;
+    }
+    console.log(`applying ${name}...`);
     await applyMigrationSql(db, sql, 'INSERT INTO schema_migrations (name, checksum) VALUES ($1, $2)', [name, checksumOf(sql)]);
+    applied.add(name);
   }
   console.log(`applied ${pending.length} migration(s).`);
 }
@@ -198,7 +251,12 @@ export function parseSteps(arg?: string): number {
   return steps;
 }
 
-export async function down(steps: number, db: Pool = pool, dir: string = MIGRATIONS_DIR): Promise<void> {
+export async function down(
+  steps: number,
+  db: Pool = pool,
+  dir: string = MIGRATIONS_DIR,
+  equivalents: Map<string, string> = loadMigrationEquivalents(),
+): Promise<void> {
   assertDownMigrationsExist(dir);
   await ensureTrackingTable(db);
   // applied_at can tie (backfilled rows, several migrations in one run), so
@@ -215,6 +273,16 @@ export async function down(steps: number, db: Pool = pool, dir: string = MIGRATI
     const downFile = join(dir, `${name}.down.sql`);
     if (!existsSync(downFile)) {
       throw new Error(`no down-migration found for ${name} (expected ${downFile}) — refusing to leave the tracking table out of sync`);
+    }
+    const partner = equivalents.get(name);
+    if (partner !== undefined) {
+      const { rows: partnerRows } = await db.query('SELECT 1 FROM schema_migrations WHERE name = $1', [partner]);
+      if (partnerRows.length > 0) {
+        // The change belongs to the partner too; only forget this copy.
+        console.log(`forgetting ${name} (identical to still-applied ${partner}; SQL not run)`);
+        await db.query('DELETE FROM schema_migrations WHERE name = $1', [name]);
+        continue;
+      }
     }
     console.log(`reverting ${name}...`);
     const sql = readFileSync(downFile, 'utf8');
@@ -263,4 +331,4 @@ if (require.main === module) {
 
 // Exported for the checksum regression test, which drives `up` against a
 // throwaway migrations directory and its own database/schema.
-export { up, verifyAppliedChecksums, ensureTrackingTable };
+export { verifyAppliedChecksums, ensureTrackingTable };

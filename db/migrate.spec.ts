@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync, rmSync, readdirSync, existsSync } from 'node:
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Pool } from 'pg';
-import { up, down, ensureTrackingTable, loadMigrationRenames, assertUniquePrefixes } from './migrate';
+import { up, down, ensureTrackingTable, loadMigrationRenames, loadMigrationEquivalents, assertUniquePrefixes } from './migrate';
 
 // ── Minimal fake Pool ──────────────────────────────────────────────────────
 
@@ -182,5 +182,70 @@ describe('migration renames', () => {
   it('the real migrations directory has unique prefixes', () => {
     const files = readdirSync(join(__dirname, 'migrations')).filter((f) => f.endsWith('.up.sql'));
     expect(() => assertUniquePrefixes(files)).not.toThrow();
+  });
+});
+
+describe('identical duplicate migrations (migration-equivalents.json)', () => {
+  let dir: string;
+  const SQL = 'ALTER TABLE t ADD CONSTRAINT c CHECK (true);\n';
+
+  beforeEach(() => {
+    dir = join(tmpdir(), `mig-eq-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '001_a.up.sql'), SQL);
+    writeFileSync(join(dir, '001_a.down.sql'), 'ALTER TABLE t DROP CONSTRAINT IF EXISTS c;\n');
+    writeFileSync(join(dir, '002_b.up.sql'), SQL);
+    writeFileSync(join(dir, '002_b.down.sql'), 'ALTER TABLE t DROP CONSTRAINT IF EXISTS c;\n');
+  });
+  afterEach(() => rmSync(dir, { recursive: true, force: true }));
+
+  const eq = new Map([
+    ['001_a', '002_b'],
+    ['002_b', '001_a'],
+  ]);
+  const ranSql = (pool: Pool) =>
+    (pool.query as jest.Mock).mock.calls.filter(([sql]: [string]) => sql.startsWith('ALTER TABLE t')).length;
+
+  it('runs the first copy and only records the second', async () => {
+    const pool = fakePool([]);
+    await up(pool, dir, eq);
+    expect(ranSql(pool)).toBe(1);
+    expect([...(pool as unknown as { _rows: Set<string> })._rows]).toEqual(['001_a', '002_b']);
+  });
+
+  it('records the earlier copy when only the later one was applied (renamed prod row)', async () => {
+    const pool = fakePool(['002_b']);
+    await up(pool, dir, eq);
+    expect(ranSql(pool)).toBe(0);
+    expect((pool as unknown as { _rows: Set<string> })._rows.has('001_a')).toBe(true);
+  });
+
+  it('refuses to skip when the listed files are not byte-identical', async () => {
+    writeFileSync(join(dir, '002_b.up.sql'), SQL + '-- edited\n');
+    const pool = fakePool([]);
+    await expect(up(pool, dir, eq)).rejects.toThrow(/differ/);
+  });
+
+  it('reverting one copy while its partner is applied only forgets the row', async () => {
+    const pool = fakePool([]);
+    await up(pool, dir, eq);
+    (pool.query as jest.Mock).mockClear();
+    const original = (pool.query as jest.Mock).getMockImplementation()!;
+    (pool.query as jest.Mock).mockImplementation((sql: string, params?: unknown[]) =>
+      sql.startsWith('SELECT 1 FROM schema_migrations')
+        ? Promise.resolve({ rows: (pool as unknown as { _rows: Set<string> })._rows.has((params as string[])[0]) ? [{}] : [] })
+        : original(sql, params),
+    );
+    await down(1, pool, dir, eq);
+    expect(ranSql(pool)).toBe(0);
+    expect([...(pool as unknown as { _rows: Set<string> })._rows]).toEqual(['001_a']);
+  });
+
+  it('the real equivalents file only pairs byte-identical migrations', () => {
+    const { readFileSync } = require('node:fs');
+    const migrationsDir = join(__dirname, 'migrations');
+    for (const [a, b] of loadMigrationEquivalents()) {
+      expect(readFileSync(join(migrationsDir, `${a}.up.sql`), 'utf8')).toBe(readFileSync(join(migrationsDir, `${b}.up.sql`), 'utf8'));
+    }
   });
 });
