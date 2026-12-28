@@ -29,10 +29,19 @@ import { NETWORK_PASSPHRASE, RPC_URL, CHANNEL_CONTRACT_ID } from '../common/stel
 //    Fixed with rpc.assembleTransaction in place of a manual
 //    sorobanData-only copy -- the parallel treasury-settlement work this
 //    session found the identical bug class independently (backend#221).
-describe('ChannelService.initiateCloseAsDelegate() (live testnet)', () => {
+// The facilitator identity registered on the deployed channel contract. Read
+// from the environment (never committed); test/env.ts generates a random key
+// when none is given, which can't be that identity, so the suite skips.
+const liveFacilitatorKey = process.env.KONFIRM_TEST_FACILITATOR_GENERATED ? undefined : process.env.FACILITATOR_SECRET_KEY;
+if (!liveFacilitatorKey) {
+  // eslint-disable-next-line no-console
+  console.warn('[live] FACILITATOR_SECRET_KEY not set: skipping delegated-close live spec');
+}
+
+(liveFacilitatorKey ? describe : describe.skip)('ChannelService.initiateCloseAsDelegate() (live testnet)', () => {
   const channel = new ChannelService();
   const server = new rpc.Server(RPC_URL);
-  const facilitatorAddress = Keypair.fromSecret('SBYXFFJCQSGC4742XGBI6F3YHGRHAWK77VBSBQJSLQNRI7IXTHX6KAAT').publicKey();
+  const facilitatorAddress = Keypair.fromSecret(liveFacilitatorKey as string).publicKey();
   // Native XLM's SAC -- allowed on the redeployed channel contract
   // specifically for this test (friendbot-funded, no SEP-24 deposit flow
   // needed, unlike USDC/EURC).

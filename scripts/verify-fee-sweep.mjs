@@ -17,7 +17,14 @@ function randomMuxedId() {
 async function main() {
   const email = `usdc-fee-sweep-verify-${Date.now()}@example.com`;
   const merchantAddr = Keypair.random();
-  const payer = Keypair.fromSecret('SBT5ZCV42YYDZEWIAM633KL5GEX6SBMCJJ546JN5JCV76O7NYC7E662T');
+  // A funded testnet payer (XLM + USDC trustline), from the environment:
+  // never commit a secret key, even a testnet one.
+  const payerSecret = process.env.VERIFY_PAYER_SECRET_KEY;
+  if (!payerSecret) {
+    console.error('set VERIFY_PAYER_SECRET_KEY to a funded TESTNET payer secret (never a mainnet key)');
+    process.exit(2);
+  }
+  const payer = Keypair.fromSecret(payerSecret);
 
   console.log('funding merchant + adding USDC trustline...');
   await friendbot(merchantAddr.publicKey());

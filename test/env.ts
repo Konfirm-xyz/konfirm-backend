@@ -1,3 +1,5 @@
+import { Keypair } from '@stellar/stellar-sdk';
+
 // Runs before any test file or application module is imported (Jest
 // `setupFiles`), so DATABASE_URL is already pointing at the dedicated test
 // database by the time src/db/pool.ts reads it — real Postgres, real
@@ -15,8 +17,11 @@ process.env.PLATFORM_FEE_ADDRESS = process.env.PLATFORM_FEE_ADDRESS ?? 'GBJG2IGP
 // resolveFacilitatorSecretKey() falls through to shelling out to the local
 // `stellar` CLI's `deployer` keyring identity (facilitator-signer.ts) — fine
 // on a dev machine with that identity configured, `spawn stellar ENOENT`
-// anywhere else, including CI. This is a throwaway, unfunded keypair: it
-// only needs to be a syntactically valid secret key for the 'fast' suite,
-// which never submits real transactions (that's 'live', against testnet).
-process.env.FACILITATOR_SECRET_KEY =
-  process.env.FACILITATOR_SECRET_KEY ?? 'SBYXFFJCQSGC4742XGBI6F3YHGRHAWK77VBSBQJSLQNRI7IXTHX6KAAT';
+// anywhere else, including CI. The fast suite never submits real
+// transactions, so a fresh random keypair per run is enough. No secret key is
+// committed: live specs that need a specific funded identity read it from the
+// environment and skip when it isn't provided.
+if (!process.env.FACILITATOR_SECRET_KEY) {
+  process.env.FACILITATOR_SECRET_KEY = Keypair.random().secret();
+  process.env.KONFIRM_TEST_FACILITATOR_GENERATED = '1';
+}
