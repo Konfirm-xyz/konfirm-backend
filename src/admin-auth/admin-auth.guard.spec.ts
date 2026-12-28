@@ -27,7 +27,7 @@ describe('AdminGuard', () => {
     adminAuth = { verifyToken: jest.fn().mockReturnValue({ ...claims }) };
     reflector = { getAllAndOverride: jest.fn().mockReturnValue(undefined) };
     guard = new AdminGuard(adminAuth as unknown as AdminAuthService, reflector as unknown as Reflector);
-    querySpy = jest.spyOn(pool, 'query').mockResolvedValue({ rows: [{ session_version: 2 }] } as never);
+    querySpy = jest.spyOn(pool, 'query').mockResolvedValue({ rows: [{ session_version: 2, role: 'superadmin' }] } as never);
   });
   afterEach(() => querySpy.mockRestore());
 
@@ -59,5 +59,18 @@ describe('AdminGuard', () => {
     expect(adminAuth.verifyToken).toHaveBeenCalledWith('t');
     const { sv: _sv, ...expected } = claims;
     expect(req.admin).toEqual(expected);
+  });
+
+  it('enforces the role stored in the database, not the token claim (demotion applies immediately)', async () => {
+    querySpy.mockResolvedValueOnce({ rows: [{ session_version: 2, role: 'support' }] } as never);
+    reflector.getAllAndOverride.mockReturnValue(['superadmin']);
+    await expect(guard.canActivate(ctx({ [ADMIN_SESSION_COOKIE]: 't' }).context)).rejects.toThrow(ForbiddenException);
+  });
+
+  it('fails closed when the stored role is missing or unknown', async () => {
+    querySpy.mockResolvedValueOnce({ rows: [{ session_version: 2, role: null }] } as never);
+    await expect(guard.canActivate(ctx({ [ADMIN_SESSION_COOKIE]: 't' }).context)).rejects.toThrow(ForbiddenException);
+    querySpy.mockResolvedValueOnce({ rows: [{ session_version: 2, role: 'root' }] } as never);
+    await expect(guard.canActivate(ctx({ [ADMIN_SESSION_COOKIE]: 't' }).context)).rejects.toThrow(ForbiddenException);
   });
 });

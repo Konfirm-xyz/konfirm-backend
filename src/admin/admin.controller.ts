@@ -126,6 +126,8 @@ const adminIdSchema = z.string().uuid('must be a valid UUID');
 @ApiTags('Admin')
 @Controller('admin')
 @UseGuards(AdminGuard)
+// Default deny: every route is superadmin-only unless it opts support in.
+@AdminRoles('superadmin')
 export class AdminController {
   constructor(
     private readonly merchants: AdminMerchantsService,
@@ -154,6 +156,7 @@ export class AdminController {
   ) {}
 
   @Get('stats')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Overview dashboard aggregates',
     description:
@@ -169,6 +172,7 @@ export class AdminController {
   // --- Merchants ---
 
   @Get('merchants')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'List all merchants', description: 'All merchants, newest first. Filter by status, paginate with limit/offset.' })
   @ApiQuery({ name: 'status', required: false, type: 'string', description: 'Filter by status: pending | active | suspended' })
   @ApiQuery({ name: 'limit', required: false, type: 'number', description: 'Max results (default 50)' })
@@ -330,6 +334,7 @@ export class AdminController {
   }
 
   @Get('merchants/:id/team')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Get team members for a merchant',
     description:
@@ -466,6 +471,7 @@ export class AdminController {
   // --- Payments ---
 
   @Get('payments')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'List all payments', description: 'All payments across every merchant, newest first. Filter by status, paginate with limit/offset.' })
   @ApiQuery({ name: 'status', required: false, type: 'string', description: 'Filter by status: paid | held | disputed' })
   @ApiQuery({ name: 'limit', required: false, type: 'number', description: 'Max results' })
@@ -514,6 +520,7 @@ export class AdminController {
   // admin_actions so the note appears in the global activity feed in addition
   // to being attached to the payment itself.
   @Post('payments/:id/notes')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Add an investigation note to a payment',
     description:
@@ -542,6 +549,7 @@ export class AdminController {
   }
 
   @Get('payments/:id/notes')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'List investigation notes for a payment',
     description: 'Returns the full notes thread for a payment, oldest first.',
@@ -614,6 +622,7 @@ export class AdminController {
   }
 
   @Get('reconciler/status')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Get reconciler cursor status',
     description:
@@ -659,6 +668,7 @@ export class AdminController {
   // --- Withdrawal attempts ---
 
   @Get('withdrawal-attempts')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'List merchant cash-out attempts',
     description:
@@ -676,6 +686,7 @@ export class AdminController {
   // --- x402 settlements ---
 
   @Get('x402-settlements')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'List x402 single-shot settlements', description: 'x402 settlements with optional status filter and pagination.' })
   @ApiQuery({ name: 'status', required: false, type: 'string', description: 'Filter by status' })
   @ApiQuery({ name: 'limit', required: false, type: 'number' })
@@ -692,6 +703,7 @@ export class AdminController {
   // --- Pay links ---
 
   @Get('links')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'List all payment links', description: 'Payment links across every merchant, newest first. Filter by active.' })
   @ApiQuery({ name: 'active', required: false, type: 'boolean', description: 'Filter by active flag: true | false' })
   @ApiQuery({ name: 'limit', required: false, type: 'number' })
@@ -708,6 +720,7 @@ export class AdminController {
   // --- Blockchain status ---
 
   @Get('blockchain/status')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Get deployed contract status',
     description: 'Deployed contract addresses and their live status (compliance, payment, treasury, channel).',
@@ -744,6 +757,7 @@ export class AdminController {
   // --- Notifications ---
 
   @Get('notifications')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'List admin notifications',
     description:
@@ -770,6 +784,7 @@ export class AdminController {
   // --- Fee revenue ---
 
   @Get('fee-revenue/summary')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'Fee revenue totals', description: 'Aggregate fee revenue from confirmed payments.' })
   @ApiResponse({ status: 200, description: 'Fee revenue summary.' })
   @ApiResponse({ status: 401, description: 'Not authenticated as admin.' })
@@ -778,6 +793,7 @@ export class AdminController {
   }
 
   @Get('fee-revenue/daily')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'Daily fee revenue series', description: 'Daily fee revenue for the last N days.' })
   @ApiQuery({ name: 'days', required: false, type: 'number', description: 'Number of days (default 30)' })
   @ApiResponse({ status: 200, description: 'Array of { date, amount } objects.' })
@@ -792,6 +808,7 @@ export class AdminController {
   // see AdminUsersService's comment for why that's the honest framing.
 
   @Get('users')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'List payer addresses',
     description: 'Every unique payer address, with payment count and volume across all statuses. Not a dedicated user table.',
@@ -809,6 +826,7 @@ export class AdminController {
   // see AdminWalletsService for why this isn't a new data source.
 
   @Get('wallets')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'List all addresses with their roles',
     description: 'Cross-references every address in the system with its roles: merchant, payer, blocked.',
@@ -824,6 +842,7 @@ export class AdminController {
   // --- Exchange rate ---
 
   @Get('exchange-rate/live')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Live exchange rates',
     description:
@@ -836,6 +855,7 @@ export class AdminController {
   }
 
   @Get('exchange-rate/conversions')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'Exchange rate conversion history', description: 'Rates applied to individual payments.' })
   @ApiQuery({ name: 'limit', required: false, type: 'number' })
   @ApiResponse({ status: 200, description: 'Array of conversion records.' })
@@ -847,6 +867,7 @@ export class AdminController {
   // --- Referrals ---
 
   @Get('referrals')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'List referrals', description: 'Referral attributions and reward status.' })
   @ApiQuery({ name: 'limit', required: false, type: 'number' })
   @ApiQuery({ name: 'offset', required: false, type: 'number' })
@@ -859,6 +880,7 @@ export class AdminController {
   // --- Bazaar listings ---
 
   @Get('bazaar-listings')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({ summary: 'List x402 Bazaar submissions', description: 'Submissions awaiting review. Only approved listings reach the public manifest.' })
   @ApiQuery({ name: 'status', required: false, type: 'string', description: 'Filter by status: pending | approved | rejected' })
   @ApiResponse({ status: 200, description: 'Array of bazaar listing records.' })
@@ -947,6 +969,7 @@ export class AdminController {
   // just written and forgotten — an audit log nobody reads back isn't
   // accountability, it's a checkbox.
   @Get('activity')
+  @AdminRoles('superadmin', 'support')
   @ApiOperation({
     summary: 'Recent admin actions',
     description: 'Audit trail of admin mutations: who, what, on what, when, plus free-text reason. Supports filtering by admin, action, target, date range, and pagination. Newest first.',

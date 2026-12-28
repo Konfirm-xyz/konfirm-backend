@@ -2,7 +2,7 @@ import { CanActivate, ExecutionContext, ForbiddenException, Injectable, SetMetad
 import { Reflector } from '@nestjs/core';
 import type { Request } from 'express';
 import { pool } from '../db/pool';
-import { AdminAuthService, AdminClaims, AdminRole } from './admin-auth.service';
+import { AdminAuthService, AdminClaims, AdminRole, isAdminRole } from './admin-auth.service';
 
 export interface AuthedAdminRequest extends Request {
   admin: AdminClaims;
@@ -12,10 +12,10 @@ export interface AuthedAdminRequest extends Request {
 // two can never collide or be confused, even in the same browser.
 const COOKIE_NAME = 'konfirm_admin_session';
 
-// Route-level role scoping. Controllers annotate handlers with
-// `@AdminRoles('superadmin')` (or a list) and the guard rejects any admin
-// whose role is not in the allowed set. Routes without the decorator stay
-// open to every authenticated admin, preserving existing behaviour.
+// Route-level role scoping. Controllers annotate handlers or classes with
+// `@AdminRoles(...)` and the guard rejects any admin whose role is not in the
+// allowed set. AdminController is superadmin-only at class level (default
+// deny) and opts `support` in per read-only route.
 export const ADMIN_ROLES_KEY = 'admin_roles';
 
 // The decorator the guard reads. Without it the key above is never set and
@@ -37,7 +37,7 @@ export class AdminGuard implements CanActivate {
 
     // Same session_version check as AuthGuard: logout bumps it, so a token
     // issued before logout stops working server-side, not just client-side.
-    const { rows } = await pool.query('SELECT session_version, status FROM admins WHERE id = $1', [claims.id]);
+    const { rows } = await pool.query('SELECT session_version, status, role FROM admins WHERE id = $1', [claims.id]);
     if (!rows[0] || rows[0].session_version !== (claims.sv ?? 0)) {
       throw new UnauthorizedException('session expired or invalid — please log in again');
     }
@@ -47,8 +47,16 @@ export class AdminGuard implements CanActivate {
       throw new UnauthorizedException('this admin account has been deactivated');
     }
 
+    // Role is enforced from the database, not the token, so a demotion takes
+    // effect on the next request. Missing/unknown role fails closed.
+    const role: unknown = rows[0].role;
+    if (!isAdminRole(role)) {
+      throw new ForbiddenException('your admin role does not permit this action');
+    }
+
     // Strip the internal session version so it never reaches a response body.
-    const { sv: _sv, ...admin } = claims;
+    const { sv: _sv, ...tokenClaims } = claims;
+    const admin: AdminClaims = { ...tokenClaims, role };
 
     // Enforce role scoping when the handler/controller declares allowed roles.
     const allowed = this.reflector.getAllAndOverride<AdminRole[] | undefined>(ADMIN_ROLES_KEY, [

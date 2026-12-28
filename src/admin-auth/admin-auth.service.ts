@@ -22,9 +22,13 @@ const DUMMY_ADMIN_PASSWORD_HASH = bcrypt.hashSync('timing-equaliser-not-a-real-a
 
 // Role carried on the admin session. `superadmin` is fully privileged;
 // `support` is scoped to payments/merchants and blocked from compliance,
-// treasury, and facilitator routes by AdminGuard. Defaults to `superadmin`
-// for rows created before the role column existed.
+// treasury, and facilitator routes by AdminGuard, which reads it from the
+// database on every request. There is no default: an unknown role fails closed.
 export type AdminRole = 'superadmin' | 'support';
+export const ADMIN_ROLE_VALUES: readonly AdminRole[] = ['superadmin', 'support'];
+export function isAdminRole(value: unknown): value is AdminRole {
+  return typeof value === 'string' && (ADMIN_ROLE_VALUES as readonly string[]).includes(value);
+}
 
 export interface AdminClaims {
   id: string;
@@ -44,7 +48,7 @@ export class AdminAuthService {
     adminLoginAttempts.assertNotLocked(account);
     // Matched case-insensitively: admin rows aren't constrained to lowercase.
     const { rows } = await pool.query(
-      'SELECT id, email, name, password_hash, session_version, status FROM admins WHERE lower(email) = $1',
+      'SELECT id, email, name, password_hash, session_version, status, role FROM admins WHERE lower(email) = $1',
       [account],
     );
     // Same generic error whether the email doesn't exist or the password is
@@ -73,16 +77,20 @@ export class AdminAuthService {
     }
     adminLoginAttempts.recordSuccess(account);
 
-    const admin: AdminClaims = { id: row.id, email: row.email, name: row.name, role: row.role ?? 'superadmin' };
+    // The role comes from the row, never a default: an unknown role fails closed.
+    if (!isAdminRole(row.role)) {
+      adminLoginAttempts.recordFailure(account);
+      throw invalid();
+    }
+    const admin: AdminClaims = { id: row.id, email: row.email, name: row.name, role: row.role };
     return { token: this.issueToken(admin, row.session_version), admin };
   }
 
   verifyToken(token: string): AdminClaims {
     try {
-      const claims = jwt.verify(token, ADMIN_JWT_SECRET) as unknown as AdminClaims;
-      // Tokens minted before the role claim existed carry no role; treat them
-      // as superadmin so existing sessions keep working after the migration.
-      return { ...claims, role: claims.role ?? 'superadmin' };
+      // The role claim is informational only: AdminGuard re-reads the role
+      // from the database on every request and enforces that value.
+      return jwt.verify(token, ADMIN_JWT_SECRET) as unknown as AdminClaims;
     } catch {
       throw new UnauthorizedException('session expired or invalid — please log in again');
     }
@@ -138,7 +146,8 @@ export class AdminAuthService {
       );
       await client.query('COMMIT');
 
-      const admin: AdminClaims = { id: row.id, email: row.email, name: row.name, role: row.role ?? 'superadmin' };
+      if (!isAdminRole(row.role)) throw new UnauthorizedException('session expired or invalid — please log in again');
+      const admin: AdminClaims = { id: row.id, email: row.email, name: row.name, role: row.role };
       return { token: this.issueToken(admin, updated.rows[0].session_version), admin };
     } catch (err) {
       await client.query('ROLLBACK');
