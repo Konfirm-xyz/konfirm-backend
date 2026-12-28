@@ -75,6 +75,21 @@ function randomReferralCode(): string {
   return code;
 }
 
+// Settings that belong to the account itself (business name, payout
+// address, login email) are the owner's. Staff sessions are refused.
+export function assertAccountOwner(caller?: Pick<MerchantClaims, 'member_id' | 'role'>): void {
+  if (caller?.member_id && caller.role !== 'owner') {
+    throw new ForbiddenException('only the account owner can change this');
+  }
+}
+
+// An owner password change or reset means the owner's credentials may have
+// been compromised: end every team-member session as well, not just the
+// owner's own.
+async function revokeMemberSessions(merchantId: string): Promise<void> {
+  await pool.query('UPDATE merchant_members SET session_version = session_version + 1 WHERE merchant_id = $1', [merchantId]);
+}
+
 @Injectable()
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
@@ -343,6 +358,7 @@ export class AuthService {
       `UPDATE merchants SET password_hash = $2, session_version = session_version + 1, updated_at = NOW() WHERE id = $1`,
       [merchantId, passwordHash],
     );
+    await revokeMemberSessions(merchantId);
     await pool.query('UPDATE password_reset_tokens SET used_at = NOW() WHERE merchant_id = $1 AND used_at IS NULL', [merchantId]);
     this.logger.log(`password reset completed for merchant ${merchantId}`);
   }
@@ -438,7 +454,9 @@ export class AuthService {
   async updateName(
     merchantId: string,
     newName: string,
+    caller?: Pick<MerchantClaims, 'member_id' | 'role'>,
   ): Promise<{ token: string; merchant: MerchantClaims }> {
+    assertAccountOwner(caller);
     const { rows } = await pool.query(
       `UPDATE merchants SET name = $2, updated_at = NOW()
        WHERE id = $1
@@ -453,7 +471,7 @@ export class AuthService {
       name: row.name,
       stellar_base_address: row.stellar_base_address,
     };
-    return { token: this.issueToken(merchant, row.session_version), merchant };
+    return this.reissueFor(caller, merchant, row.session_version);
   }
 
   // Sends a verification token to the *new* address.  The actual email swap
@@ -614,7 +632,9 @@ export class AuthService {
     merchantId: string,
     currentPassword: string,
     newAddress: string,
+    caller?: Pick<MerchantClaims, 'member_id' | 'role'>,
   ): Promise<{ token: string; merchant: MerchantClaims }> {
+    assertAccountOwner(caller);
     const { rows } = await pool.query(
       'SELECT password_hash, session_version FROM merchants WHERE id = $1',
       [merchantId],
@@ -640,7 +660,7 @@ export class AuthService {
       stellar_base_address: row.stellar_base_address,
     };
     this.logger.log(`stellar_base_address updated for merchant ${merchantId}`);
-    return { token: this.issueToken(merchant, row.session_version), merchant };
+    return this.reissueFor(caller, merchant, row.session_version);
   }
 
   // Self-service rotation for a merchant who is already logged in — no reset
@@ -681,6 +701,7 @@ export class AuthService {
        RETURNING session_version`,
       [merchantId, passwordHash],
     );
+    await revokeMemberSessions(merchantId);
 
     const merchant: MerchantClaims = {
       id: row.id,
@@ -698,6 +719,25 @@ export class AuthService {
     } catch {
       throw new UnauthorizedException('session expired or invalid — please log in again');
     }
+  }
+
+  // A request that arrived on a team-member session must leave on one: the
+  // re-issued token keeps member_id/role and the member's own session_version,
+  // so it still ends when the member is removed. Never mint a direct-owner
+  // token for a member caller.
+  private async reissueFor(
+    caller: Pick<MerchantClaims, 'member_id' | 'role'> | undefined,
+    merchant: MerchantClaims,
+    merchantSessionVersion: number,
+  ): Promise<{ token: string; merchant: MerchantClaims }> {
+    if (!caller?.member_id) return { token: this.issueToken(merchant, merchantSessionVersion), merchant };
+    const { rows } = await pool.query<{ role: 'owner' | 'staff'; session_version: number }>(
+      'SELECT role, session_version FROM merchant_members WHERE id = $1 AND merchant_id = $2',
+      [caller.member_id, merchant.id],
+    );
+    if (!rows[0]) throw new UnauthorizedException('session expired or invalid — please log in again');
+    const claims: MerchantClaims = { ...merchant, member_id: caller.member_id, role: rows[0].role };
+    return { token: this.issueToken(claims, rows[0].session_version), merchant: claims };
   }
 
   private issueToken(merchant: MerchantClaims, sessionVersion: number): string {

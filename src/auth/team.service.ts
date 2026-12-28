@@ -325,8 +325,17 @@ export class TeamService {
     email: string,
     name: string,
     password: string,
+    currentPassword: string,
   ): Promise<{ token: string; memberId: string }> {
     email = normalizeEmail(email);
+
+    const { rows: owner } = await pool.query<{ password_hash: string }>(
+      'SELECT password_hash FROM merchants WHERE id = $1',
+      [merchantId],
+    );
+    if (!owner[0] || !(await bcrypt.compare(currentPassword, owner[0].password_hash))) {
+      throw new BadRequestException('current password is incorrect');
+    }
 
     // Idempotency: if the owner row already exists, just return a new token.
     const { rows: existing } = await pool.query(

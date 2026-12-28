@@ -4,7 +4,7 @@ import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { z } from 'zod';
 import { ZodValidationPipe } from '../zod-validation.pipe';
-import { AuthService } from './auth.service';
+import { AuthService, assertAccountOwner } from './auth.service';
 import { AuthedRequest, AuthGuard, SESSION_COOKIE } from './auth.guard';
 import { TeamService } from './team.service';
 import { zodBody } from '../common/zod-to-openapi';
@@ -56,6 +56,13 @@ export const changePasswordSchema = z.object({
 
 const resetPasswordSchema = z.object({
   token: z.string().min(20).max(200),
+  password: passwordSchema,
+});
+
+// The account password re-authenticates the caller: a stolen or escalated
+// session alone must not be able to mint a separate owner login.
+const bootstrapOwnerSchema = z.object({
+  current_password: z.string().min(1, 'current password is required'),
   password: passwordSchema,
 });
 
@@ -461,13 +468,14 @@ export class AuthController {
       'Only meaningful for sessions that were issued via the standard merchant login ' +
       '(no member_id). Member sessions already have a row and receive 409.',
   })
-  @ApiBody(zodBody(z.object({ password: passwordSchema }), 'Bootstrap owner'))
+  @ApiBody(zodBody(bootstrapOwnerSchema, 'Bootstrap owner'))
+  @ApiResponse({ status: 400, description: 'current_password is incorrect.' })
   @ApiResponse({ status: 200, description: 'Owner row created or already existed. Returns { ok: true }.' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
   @ApiResponse({ status: 409, description: 'A member row for this merchant+email already exists.' })
   async bootstrapOwner(
-    @Body(new ZodValidationPipe(z.object({ password: passwordSchema })))
-    body: { password: string },
+    @Body(new ZodValidationPipe(bootstrapOwnerSchema))
+    body: z.infer<typeof bootstrapOwnerSchema>,
     @Req() req: AuthedRequest,
     @Res({ passthrough: true }) res: Response,
   ) {
@@ -475,7 +483,7 @@ export class AuthController {
     if (member_id) {
       throw new BadRequestException('already a team member — no bootstrap needed');
     }
-    const { token, memberId: newMemberId } = await this.team.bootstrapOwner(merchantId, email, name, body.password);
+    const { token, memberId: newMemberId } = await this.team.bootstrapOwner(merchantId, email, name, body.password, body.current_password);
     this.setSessionCookie(res, token);
     return { ok: true, member_id: newMemberId };
   }
@@ -502,7 +510,7 @@ export class AuthController {
     @Req() req: AuthedRequest,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const { token, merchant } = await this.auth.updateName(req.merchant.id, body.name);
+    const { token, merchant } = await this.auth.updateName(req.merchant.id, body.name, req.merchant);
     this.setSessionCookie(res, token);
     return { merchant };
   }
@@ -532,6 +540,7 @@ export class AuthController {
     @Body(new ZodValidationPipe(requestEmailChangeSchema)) body: z.infer<typeof requestEmailChangeSchema>,
     @Req() req: AuthedRequest,
   ) {
+    assertAccountOwner(req.merchant);
     try {
       await this.auth.requestEmailChange(req.merchant.id, body.email, body.current_password);
     } catch (err) {
@@ -602,6 +611,7 @@ export class AuthController {
       req.merchant.id,
       body.current_password,
       body.stellar_base_address,
+      req.merchant,
     );
     this.setSessionCookie(res, token);
     return { merchant };
