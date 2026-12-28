@@ -1,6 +1,7 @@
 import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { validateMigrationPairs } from '../db/migrate';
+import { loadMigrationEquivalents } from '../db/migrate';
 
 describe('Database Migration Down Parity (Issue #251)', () => {
   const migrationsDir = join(__dirname, '../db/migrations');
@@ -21,7 +22,15 @@ describe('Database Migration Down Parity (Issue #251)', () => {
       group.push(f);
       byContent.set(content, group);
     }
-    const duplicates = [...byContent.values()].filter((group) => group.length > 1);
+    // A byte-identical pair is allowed only when it is declared in
+    // db/migration-equivalents.json, which makes the runner apply it once.
+    const equivalents = loadMigrationEquivalents();
+    const duplicates = [...byContent.values()]
+      .filter((group) => group.length > 1)
+      .filter(
+        (group) =>
+          !(group.length === 2 && equivalents.get(group[0].replace(/\.up\.sql$/, '')) === group[1].replace(/\.up\.sql$/, '')),
+      );
     expect(duplicates).toEqual([]);
   });
 

@@ -1,3 +1,7 @@
 {
+  "034_admin_deactivation": "035_admin_deactivation",
+  "036_merchant_api_keys": "048_merchant_api_keys",
+  "037_merchant_webhooks": "049_merchant_webhooks",
+  "038_payment_attestation_failures": "051_payment_attestation_failures",
   "039_payment_flag_reason_check": "052_payment_flag_reason_check"
 }
