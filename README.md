@@ -105,6 +105,7 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
 | `ENABLE_TESTNET_FAUCET` | No | Set to exactly `true` to open the `/deposits` testnet faucet. Off by default, so production answers those routes with 404 |
 | `PORT` | No | Defaults to `3001` |
 | `SENTRY_DSN` | No | Enables error tracking (see Logging & error tracking below); a no-op without it |
+| `DEFAULT_MERCHANT_FEE_BPS` | No | Fee in basis points for **new** merchants at signup (existing merchants are never changed). Whole number 0–10000, else the API refuses to boot. Unset keeps the historical 10 bps; `.env.example` sets 0 for the beta. Reversible business decision |
 | `NODE_ENV` | **Security-relevant** | Only `development` or `test` enable dev conveniences (default session secrets, deployer-key facilitator fallback, Swagger UI, non-`secure` cookies, localhost webhooks). Unset or any other value (`staging`, `preview`, typos) is treated as production: the server refuses to boot without real, distinct `JWT_SECRET`/`ADMIN_JWT_SECRET`. The Docker image sets `production`. `production` also selects JSON log lines |
 | `PLATFORM_FEE_ADDRESS` | Recommended | A dedicated Stellar account (see `scripts/setup-fee-collection-account.mjs`) that receives Konfirm's checkout fee as a second payment operation in the same transaction as the merchant's. Unset means checkout skips fee collection entirely rather than failing — see [Fees](#fees) below. |
 

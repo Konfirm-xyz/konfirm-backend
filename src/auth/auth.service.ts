@@ -9,6 +9,7 @@ import { assertDistinctSecrets, resolveSessionSecret } from '../common/secrets';
 import { merchantLoginAttempts } from '../common/login-attempts';
 import { MAILER, Mailer } from '../mail/mailer';
 import { isProductionLike } from '../common/runtime-env';
+import { defaultMerchantFeeBps } from '../common/merchant-fee-default';
 
 // Production refuses to start without a real secret — see common/secrets.ts.
 const JWT_SECRET = resolveSessionSecret('JWT_SECRET', 'dev-only-insecure-secret-change-me');
@@ -161,10 +162,12 @@ export class AuthService {
     const { rows } = await pool.query(
       `INSERT INTO merchants
         (email, password_hash, name, stellar_base_address, status, referral_code,
-         promo_fee_bps, promo_expires_at, promo_volume_cap_usdc)
-       VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8)
+         promo_fee_bps, promo_expires_at, promo_volume_cap_usdc, fee_bps)
+       VALUES ($1, $2, $3, $4, 'pending', $5, $6, $7, $8, $9)
        RETURNING id, email, name, stellar_base_address, status`,
-      [email, passwordHash, name, stellarBaseAddress, ownCode, promoFeeBps, promoExpiresAt, promoVolumeCap],
+      // fee_bps passed explicitly: the schema default (10) is not the source
+      // of truth for new merchants — DEFAULT_MERCHANT_FEE_BPS is.
+      [email, passwordHash, name, stellarBaseAddress, ownCode, promoFeeBps, promoExpiresAt, promoVolumeCap, defaultMerchantFeeBps()],
     ).catch((err: { code?: string }) => {
       // A concurrent signup passed the pre-check above; map the unique violation to 409 (#439).
       if (err?.code === '23505') throw new ConflictException('an account with this email already exists');
