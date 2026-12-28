@@ -30,6 +30,11 @@ export class PoolShutdownService implements BeforeApplicationShutdown, OnApplica
   }
 
   async onApplicationShutdown(signal?: string): Promise<void> {
+    // The pool is a process-wide singleton that outlives any one Nest app.
+    // Only a real process signal (enableShutdownHooks) means the process is
+    // going away; a programmatic app.close() — e.g. one test app among
+    // several in a jest worker — must not end it for everyone else.
+    if (!signal) return;
     const timeoutMs = drainTimeoutMs();
     const deadline = Date.now() + timeoutMs;
 

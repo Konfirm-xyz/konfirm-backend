@@ -76,4 +76,10 @@ describe('PoolShutdownService', () => {
 
     expect(mockPool.end).toHaveBeenCalledTimes(1);
   });
+
+  it('leaves the shared pool open on a programmatic close with no signal', async () => {
+    const svc = new PoolShutdownService(registryWith({}));
+    await svc.onApplicationShutdown(undefined);
+    expect(mockPool.end).not.toHaveBeenCalled();
+  });
 });
