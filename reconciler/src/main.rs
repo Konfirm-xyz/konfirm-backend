@@ -746,7 +746,10 @@ async fn poll_once(
         // look for it when a fee is actually expected, to avoid a Horizon
         // round trip on every single payment.
         let expected_fee_bps = store.effective_fee_bps(merchant).await?;
-        let (fee_usdc, fee_paging_token): (rust_decimal::Decimal, Option<String>) = if expected_fee_bps > 0 {
+        // The fee leg's raw amount (payment asset units) and paging token, if
+        // one exists. Its amount is compared against the expected fee below:
+        // a leg's presence alone proves nothing.
+        let (observed_fee_raw, fee_paging_token): (Option<rust_decimal::Decimal>, Option<String>) = if expected_fee_bps > 0 {
             match platform_fee_address() {
                 Some(fee_address) => {
                     let sibling_ops = horizon.operations_for_transaction(&op.transaction_hash).await?;
@@ -768,11 +771,7 @@ async fn poll_once(
                                 .unwrap_or("0")
                                 .parse()
                                 .context("horizon returned a non-decimal fee amount")?;
-                            let fee_usd = match applied_rate {
-                                Some(rate) => raw_fee * rate,
-                                None => raw_fee,
-                            };
-                            (fee_usd, Some(fee_op.paging_token.clone()))
+                            (Some(raw_fee), Some(fee_op.paging_token.clone()))
                         }
                         None => {
                             tracing::warn!(
@@ -781,14 +780,14 @@ async fn poll_once(
                                 expected_fee_bps,
                                 "expected a platform fee leg but found none in this transaction"
                             );
-                            (rust_decimal::Decimal::ZERO, None)
+                            (None, None)
                         }
                     }
                 }
-                None => (rust_decimal::Decimal::ZERO, None),
+                None => (None, None),
             }
         } else {
-            (rust_decimal::Decimal::ZERO, None)
+            (None, None)
         };
 
         // Checked against the session's link before anything is written, so a
@@ -803,24 +802,39 @@ async fn poll_once(
         let verdict_issuer = asset_issuer.as_deref();
         let verdict = verdict::assess(link.as_ref(), raw_paid, &asset_code, verdict_issuer);
 
-        // Fee status (docs/design/qr-fee-collection.md, Option B). A fee leg
-        // on-chain means collected. Without it, the fee is owed by the merchant,
-        // in the payment's own asset, rounded down to a stroop so it never asks
-        // for more than the merchant owes. A deployment without a fee account
-        // collects no fee, so nothing is owed.
+        // Fee status (docs/design/qr-fee-collection.md, Option B). A fee leg of
+        // at least the expected fee means collected. A short leg or no leg
+        // means the merchant owes the difference, in the payment's own asset,
+        // rounded down to a stroop so it never asks for more than is owed.
+        // A short leg counts as a partial payment: only the shortfall is owed.
+        // A deployment without a fee account collects no fee, so nothing is owed.
+        let to_usd = |raw: rust_decimal::Decimal| match applied_rate {
+            Some(rate) => raw * rate,
+            None => raw,
+        };
         let (fee_status, fee_owed_raw, fee_usdc): (&str, Option<rust_decimal::Decimal>, rust_decimal::Decimal) =
             if expected_fee_bps == 0 || platform_fee_address().is_none() {
                 ("none", None, rust_decimal::Decimal::ZERO)
-            } else if fee_paging_token.is_some() {
-                ("collected", None, fee_usdc)
             } else {
-                let owed = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor()?);
-                let owed_usd = match applied_rate {
-                    Some(rate) => owed * rate,
-                    None => owed,
-                };
-                tracing::info!(merchant_id = %merchant.id, owed = %owed, asset = %asset_code, "fee owed by merchant (no fee leg on-chain)");
-                ("owed", Some(owed), owed_usd)
+                let expected = money::owed_fee(raw_paid, expected_fee_bps, money::configured_floor()?);
+                match money::fee_outcome(expected, observed_fee_raw) {
+                    money::FeeOutcome::Collected => ("collected", None, to_usd(observed_fee_raw.unwrap_or(expected))),
+                    money::FeeOutcome::Owed(owed) => {
+                        if let Some(observed) = observed_fee_raw {
+                            tracing::warn!(
+                                tx_hash = %op.transaction_hash,
+                                merchant_id = %merchant.id,
+                                expected = %expected,
+                                observed = %observed,
+                                owed = %owed,
+                                "platform fee leg is short of the expected fee; recording the shortfall as owed"
+                            );
+                        } else {
+                            tracing::info!(merchant_id = %merchant.id, owed = %owed, asset = %asset_code, "fee owed by merchant (no fee leg on-chain)");
+                        }
+                        ("owed", Some(owed), to_usd(expected))
+                    }
+                }
             };
         if verdict.status == "held" {
             tracing::warn!(

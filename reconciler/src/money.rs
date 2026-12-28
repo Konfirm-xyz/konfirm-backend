@@ -30,6 +30,27 @@ pub fn owed_fee(amount: Decimal, bps: i32, floor: Decimal) -> Decimal {
     Decimal::from_i128_with_scale(fee_stroops(amount_stroops, bps, floor_stroops), 7)
 }
 
+/// Outcome of comparing an on-chain fee leg against the expected fee.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeeOutcome {
+    /// The leg covers the expected fee (or no fee was expected).
+    Collected,
+    /// The merchant owes this much more, in the payment's asset.
+    Owed(Decimal),
+}
+
+/// Compares in raw asset units, before any USD conversion. A leg of at least
+/// `expected` is collected; a short or missing leg leaves the shortfall owed.
+/// No leg at all is always `Owed(expected)`, even when that is zero, which
+/// keeps the earlier no-leg behaviour unchanged.
+pub fn fee_outcome(expected: Decimal, observed: Option<Decimal>) -> FeeOutcome {
+    match observed {
+        Some(got) if got >= expected => FeeOutcome::Collected,
+        Some(got) if got > Decimal::ZERO => FeeOutcome::Owed(expected - got),
+        _ => FeeOutcome::Owed(expected),
+    }
+}
+
 /// Parses a non-negative decimal with the same rule as `DECIMAL_PATTERN` in
 /// src/common/money-rules.ts: digits with at most one '.', at least one digit,
 /// surrounding whitespace allowed. No sign, no inner whitespace, no exponent.
@@ -63,6 +84,42 @@ pub fn configured_floor() -> Result<Decimal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn d(s: &str) -> Decimal {
+        Decimal::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn fee_outcome_exact_leg_is_collected() {
+        assert_eq!(fee_outcome(d("0.1"), Some(d("0.1000000"))), FeeOutcome::Collected);
+    }
+
+    #[test]
+    fn fee_outcome_over_leg_is_collected() {
+        assert_eq!(fee_outcome(d("0.1"), Some(d("0.25"))), FeeOutcome::Collected);
+    }
+
+    #[test]
+    fn fee_outcome_short_leg_owes_the_shortfall() {
+        // A 1-stroop leg against a 0.1 fee must not count as collected.
+        assert_eq!(fee_outcome(d("0.1"), Some(d("0.0000001"))), FeeOutcome::Owed(d("0.0999999")));
+        assert_eq!(fee_outcome(d("0.1"), Some(d("0.0999999"))), FeeOutcome::Owed(d("0.0000001")));
+    }
+
+    #[test]
+    fn fee_outcome_absent_or_zero_leg_owes_everything() {
+        assert_eq!(fee_outcome(d("0.1"), None), FeeOutcome::Owed(d("0.1")));
+        assert_eq!(fee_outcome(d("0.1"), Some(Decimal::ZERO)), FeeOutcome::Owed(d("0.1")));
+        assert_eq!(fee_outcome(Decimal::ZERO, None), FeeOutcome::Owed(Decimal::ZERO));
+    }
+
+    #[test]
+    fn fee_outcome_advisory_scenario() {
+        // 100 USDC at 10 bps, payer sends a 1-stroop fee leg.
+        let expected = owed_fee(d("100"), 10, Decimal::ZERO);
+        assert_eq!(expected, d("0.1"));
+        assert_eq!(fee_outcome(expected, Some(d("0.0000001"))), FeeOutcome::Owed(d("0.0999999")));
+    }
 
     // The same vectors the backend's money-rules.spec.ts checks.
     #[test]
