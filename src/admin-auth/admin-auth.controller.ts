@@ -7,6 +7,7 @@ import { ZodValidationPipe } from '../zod-validation.pipe';
 import { AdminAuthService } from './admin-auth.service';
 import { AdminGuard, ADMIN_SESSION_COOKIE, AuthedAdminRequest } from './admin-auth.guard';
 import { zodBody } from '../common/zod-to-openapi';
+import { isProductionLike } from '../common/runtime-env';
 
 // Same 10/min rationale as auth.controller.ts's AUTH_THROTTLE.
 const AUTH_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
@@ -118,7 +119,7 @@ export class AdminAuthController {
       sameSite: 'strict',
       // Same NODE_ENV-driven reasoning as the merchant cookie — see
       // auth.controller.ts's setSessionCookie.
-      secure: process.env.NODE_ENV === 'production',
+      secure: isProductionLike(),
       maxAge: COOKIE_MAX_AGE_MS,
     });
   }

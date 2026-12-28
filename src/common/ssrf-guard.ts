@@ -2,6 +2,7 @@ import { lookup as dnsLookup, LookupAddress } from 'node:dns';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { BlockList, isIP } from 'node:net';
+import { isDevOrTest } from './runtime-env';
 
 // Outbound requests to merchant-supplied URLs (webhooks) must never reach the
 // platform's own network: loopback, private ranges, link-local (cloud
@@ -53,7 +54,7 @@ const LOCAL_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 /** Local receivers are allowed only while developing or testing. */
 export function allowLocalWebhooks(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.NODE_ENV === 'development' || env.NODE_ENV === 'test';
+  return isDevOrTest(env);
 }
 
 function ipv4FromMapped(address: string): string | null {

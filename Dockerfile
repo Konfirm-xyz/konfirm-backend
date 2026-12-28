@@ -13,6 +13,11 @@ RUN chown -R node:node /app
 
 USER node
 
+# Security-relevant: anything other than development/test is treated as
+# production (src/common/runtime-env.ts), but set it explicitly so logs,
+# Sentry and the boot checks agree on what this image is.
+ENV NODE_ENV=production
+
 # PORT is injected by the hosting platform at runtime — src/main.ts already
 # reads process.env.PORT with a local-dev fallback.
 # Runs node directly (same command as the `start` script) so node is PID 1 and

@@ -14,6 +14,7 @@ import { assertKmsFacilitatorIsSeparateAtBoot, assertSeparateHotKeys } from './c
 import { assertNetworkReady } from './common/stellar-network';
 import { assertPlatformFeeFloorValid } from './common/money-rules';
 import { buildCorsMiddleware } from './common/cors';
+import { isDevOrTest } from './common/runtime-env';
 
 async function bootstrap() {
   // Refuse to start if the facilitator, deployer, and fee keys overlap.
@@ -81,7 +82,7 @@ async function bootstrap() {
 
   // Only mount the interactive UI outside production — the JSON spec is
   // generated regardless so CI/tooling can consume it without a running server.
-  if (process.env.NODE_ENV !== 'production') {
+  if (isDevOrTest()) {
     SwaggerModule.setup('api-docs', app, document, {
       swaggerOptions: {
         // Persist auth across page reloads during local development.
@@ -99,7 +100,7 @@ async function bootstrap() {
   await app.listen(port);
   // eslint-disable-next-line no-console
   console.log(`konfirm-backend listening on :${port}`);
-  if (process.env.NODE_ENV !== 'production') {
+  if (isDevOrTest()) {
     // eslint-disable-next-line no-console
     console.log(`Swagger UI available at http://localhost:${port}/api-docs`);
   }

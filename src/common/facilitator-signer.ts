@@ -5,6 +5,7 @@ import type { Ed25519Signer } from '@x402/stellar';
 import { Keypair } from '@stellar/stellar-sdk';
 import { createKmsEd25519Signer } from './kms-ed25519-signer';
 import { NETWORK_CAIP2, TREASURY_SIGNERS } from './stellar-network';
+import { isProductionLike } from './runtime-env';
 
 const execFileAsync = promisify(execFile);
 
@@ -24,7 +25,7 @@ const execFileAsync = promisify(execFile);
 async function resolveFacilitatorSecretKey(): Promise<string | null> {
   const dedicated = process.env.FACILITATOR_SECRET_KEY;
   if (dedicated) return dedicated;
-  if (process.env.NODE_ENV === 'production') {
+  if (isProductionLike()) {
     throw new Error(
       'production needs FACILITATOR_KMS_KEY_ID or FACILITATOR_SECRET_KEY — refusing to sign with the deployer key',
     );

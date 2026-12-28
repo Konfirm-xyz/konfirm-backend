@@ -16,7 +16,7 @@ describe('resolveSessionSecret', () => {
   });
 
   it('refuses to start in production with no secret at all', () => {
-    expect(() => resolveSessionSecret('JWT_SECRET', DEV, { NODE_ENV: 'production' }, silent)).toThrow(/must be set in production/);
+    expect(() => resolveSessionSecret('JWT_SECRET', DEV, { NODE_ENV: 'production' }, silent)).toThrow(/must be set/);
   });
 
   it('refuses a short secret in production', () => {
@@ -50,5 +50,26 @@ describe('assertDistinctSecrets', () => {
 
   it('allows distinct values in production', () => {
     expect(() => assertDistinctSecrets(STRONG, 'b'.repeat(40), names, { NODE_ENV: 'production' })).not.toThrow();
+  });
+});
+
+// NODE_ENV unset, misspelled or "staging" must behave like production: the
+// insecure fallbacks are opt-in (development/test), never opt-out.
+describe('fail-closed defaults for non-dev NODE_ENV', () => {
+  const names: [string, string] = ['JWT_SECRET', 'ADMIN_JWT_SECRET'];
+  it.each([[undefined], [''], ['staging'], ['prod'], ['Production'], ['preview']])(
+    'NODE_ENV=%p refuses the dev default and a missing secret',
+    (nodeEnv) => {
+      const env = (nodeEnv === undefined ? {} : { NODE_ENV: nodeEnv }) as NodeJS.ProcessEnv;
+      expect(() => resolveSessionSecret('JWT_SECRET', DEV, env, silent)).toThrow(/must be set/);
+      expect(() => resolveSessionSecret('JWT_SECRET', DEV, { ...env, JWT_SECRET: DEV.padEnd(40, 'x') }, silent)).not.toThrow();
+      const padded = DEV.padEnd(MIN_PRODUCTION_SECRET_LENGTH, 'x');
+      expect(() => resolveSessionSecret('JWT_SECRET', padded, { ...env, JWT_SECRET: padded }, silent)).toThrow(/dev default/);
+      expect(() => assertDistinctSecrets(STRONG, STRONG, names, env)).toThrow(/must be different/);
+    },
+  );
+
+  it('still allows the dev default in test', () => {
+    expect(resolveSessionSecret('JWT_SECRET', DEV, { NODE_ENV: 'test' }, silent)).toBe(DEV);
   });
 });

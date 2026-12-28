@@ -8,6 +8,7 @@ import { AuthService, assertAccountOwner } from './auth.service';
 import { AuthedRequest, AuthGuard, SESSION_COOKIE } from './auth.guard';
 import { TeamService } from './team.service';
 import { zodBody } from '../common/zod-to-openapi';
+import { isProductionLike } from '../common/runtime-env';
 
 // Password-guessing and account-creation-spam both live here — 10/min per
 // IP is generous for a real user, punishing for a script.
@@ -655,11 +656,11 @@ export class AuthController {
       httpOnly: true,
       sameSite: 'lax',
       // Driven by NODE_ENV rather than a manual flip at deploy time — plain
-      // http locally (NODE_ENV unset/development), real HTTPS wherever
-      // NODE_ENV=production is actually set (see README's Deployment
+      // http locally (NODE_ENV=development/test only), real HTTPS everywhere
+      // else, including an unset NODE_ENV (fails closed, see runtime-env.ts) (see README's Deployment
       // section), so this is correct by construction instead of relying on
       // someone remembering to edit this after the first real deploy.
-      secure: process.env.NODE_ENV === 'production',
+      secure: isProductionLike(),
       maxAge: COOKIE_MAX_AGE_MS,
     });
   }

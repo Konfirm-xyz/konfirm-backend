@@ -8,6 +8,7 @@ import { MIN_REFERRAL_QUALIFYING_AMOUNT_USDC } from '../referrals/referral-rewar
 import { assertDistinctSecrets, resolveSessionSecret } from '../common/secrets';
 import { merchantLoginAttempts } from '../common/login-attempts';
 import { MAILER, Mailer } from '../mail/mailer';
+import { isProductionLike } from '../common/runtime-env';
 
 // Production refuses to start without a real secret — see common/secrets.ts.
 const JWT_SECRET = resolveSessionSecret('JWT_SECRET', 'dev-only-insecure-secret-change-me');
@@ -185,7 +186,7 @@ export class AuthService {
     try {
       const verifyToken = await this.createEmailVerificationToken(merchant.id);
       const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
-      if (process.env.NODE_ENV === 'production' && !process.env.APP_URL) {
+      if (isProductionLike() && !process.env.APP_URL) {
         throw new Error('APP_URL must be set in production to build verification links');
       }
       // Mailer only exposes send() (see mail/mailer.ts) — same pattern as
@@ -315,7 +316,7 @@ export class AuthService {
     const merchantId = rows[0].id;
 
     const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
-    if (process.env.NODE_ENV === 'production' && !process.env.APP_URL) {
+    if (isProductionLike() && !process.env.APP_URL) {
       throw new Error('APP_URL must be set in production to build reset links');
     }
 
@@ -515,7 +516,7 @@ export class AuthService {
     }
 
     const appUrl = process.env.APP_URL ?? 'http://localhost:3000';
-    if (process.env.NODE_ENV === 'production' && !process.env.APP_URL) {
+    if (isProductionLike() && !process.env.APP_URL) {
       throw new Error('APP_URL must be set in production to build email-change links');
     }
 
