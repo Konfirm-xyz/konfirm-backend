@@ -36,7 +36,7 @@ describe('GET /admin/fees/owed (e2e)', () => {
     await pool.query('DELETE FROM admin_actions WHERE admin_id IN (SELECT id FROM admins WHERE email = $1)', [adminEmail]);
     await pool.query('DELETE FROM admins WHERE email = $1', [adminEmail]);
     await app.close();
-    await pool.end();
+    // The pool is shared with the next describe in this file; it ends there.
   });
 
   it('requires an authenticated admin', async () => {
