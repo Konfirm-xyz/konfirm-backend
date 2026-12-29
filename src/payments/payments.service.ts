@@ -214,6 +214,12 @@ export class PaymentsService {
   async listForMerchant(merchantId: string, limit = 25, offset = 0) {
     const { rows } = await pool.query(
       `SELECT p.id, p.muxed_id, p.amount_usdc, p.fee_usdc, p.net_usdc,
+              -- amount_usdc/fee_usdc/net_usdc are USD-equivalent: for XLM/EURC the
+              -- reconciler multiplied by fx_rate_to_usd. net_amount is what the
+              -- merchant actually received, in asset_code units (what the link asked for).
+              CASE WHEN p.fx_rate_to_usd IS NULL OR p.fx_rate_to_usd = 0 THEN p.net_usdc
+                   ELSE ROUND(p.net_usdc / p.fx_rate_to_usd, 7) END::text AS net_amount,
+              p.fx_rate_to_usd::text AS fx_rate_to_usd,
               p.asset_code, p.payer_address, p.tx_hash, p.created_at,
               p.status, p.flag_reason, p.fee_status, p.fee_owed_raw::text AS fee_owed_raw, p.fee_asset_code,
               l.description AS link_description
