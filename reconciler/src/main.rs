@@ -54,7 +54,11 @@ pub fn eurc_issuer() -> String {
 // newly-suspended merchants. Matches the "poll+cron" idiom already used
 // everywhere else in this codebase (the keeper/sweeper services on the
 // Node side) rather than inventing a push/signal-based reload mechanism.
-const MERCHANT_REFRESH_SECS: u64 = 60;
+// 5s, not 60s: a new merchant's first payment can't be Konfirmed before their
+// watcher exists, so this is on the Konfirm-60 critical path. The query is one
+// indexed-free scan of `merchants` — fine at beta scale; revisit (incremental
+// by created_at, or LISTEN/NOTIFY) well before ~10^5 merchants.
+const MERCHANT_REFRESH_SECS: u64 = 5;
 
 // The liveness watchdog for watch-all: every loop iteration (the merchant
 // refresh loop and each merchant's poll loop) stamps LAST_TICK. If nothing
@@ -1108,6 +1112,22 @@ mod now_cursor_tests {
         let persist = |_c: String| async { panic!("persist must not be called for a numeric cursor") };
         advance_now_cursor(&mut cursor, resolve, persist).await.unwrap();
         assert_eq!(cursor, "42");
+    }
+}
+
+#[cfg(test)]
+mod refresh_cadence_tests {
+    use super::{LIVENESS_STALE_SECS, MERCHANT_REFRESH_SECS};
+
+    #[test]
+    fn new_merchants_are_picked_up_fast_enough_for_konfirm_60() {
+        assert!(MERCHANT_REFRESH_SECS <= 10, "new-merchant pickup delay eats into the 60s Konfirm budget");
+        assert!(MERCHANT_REFRESH_SECS >= 1);
+    }
+
+    #[test]
+    fn refresh_never_trips_the_liveness_watchdog() {
+        assert!(LIVENESS_STALE_SECS >= MERCHANT_REFRESH_SECS * 10);
     }
 }
 
