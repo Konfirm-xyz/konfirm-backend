@@ -54,6 +54,25 @@ struct PaymentsResponse {
     embedded: Embedded,
 }
 
+/// Just enough of a payment record to pick a start cursor (see start_cursor.rs).
+#[derive(Debug, Deserialize, Clone)]
+pub struct CursorRecord {
+    pub paging_token: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CursorEmbedded {
+    records: Vec<CursorRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CursorPage {
+    #[serde(rename = "_embedded")]
+    embedded: CursorEmbedded,
+}
+
 pub struct HorizonClient {
     base_url: String,
     http: reqwest::Client,
@@ -97,6 +116,25 @@ impl HorizonClient {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Horizon request failed with no captured error")))
+    }
+
+    /// One page of the account's payments, newest first; `cursor` = continue
+    /// after that paging token.
+    pub async fn payments_desc_page(&self, account: &str, cursor: Option<&str>, limit: u32) -> Result<Vec<CursorRecord>> {
+        let mut url = format!("{}/accounts/{}/payments?order=desc&limit={}", self.base_url, account, limit);
+        if let Some(c) = cursor {
+            url.push_str(&format!("&cursor={c}"));
+        }
+        let resp = self
+            .get_with_retry(&url)
+            .await
+            .context("horizon request failed while resolving start cursor")?
+            .error_for_status()
+            .context("horizon returned an error status while resolving start cursor")?
+            .json::<CursorPage>()
+            .await
+            .context("failed to parse horizon response while resolving start cursor")?;
+        Ok(resp.embedded.records)
     }
 
     pub async fn payments_since(&self, account: &str, cursor: &str, limit: u32) -> Result<Vec<PaymentOp>> {

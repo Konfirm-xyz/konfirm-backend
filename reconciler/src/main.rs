@@ -2,6 +2,7 @@ mod compliance;
 mod horizon;
 mod money;
 mod muxed;
+mod start_cursor;
 mod store;
 mod verdict;
 
@@ -454,6 +455,18 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
             }
         }
     };
+    // First-ever start for this merchant: begin just before signup, never at
+    // "newest payment now" (that skipped a payment made before this task
+    // started; see start_cursor.rs).
+    let created_epoch = loop {
+        match store.merchant_created_epoch(merchant_id).await {
+            Ok(e) => break e,
+            Err(err) => {
+                tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to load merchant signup time — retrying");
+                tokio::time::sleep(backoff).await;
+            }
+        }
+    };
     let mut pending_checks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     let mut failures = OpFailureTracker::default();
     let mut in_flight: Option<PaymentOp> = None;
@@ -471,7 +484,11 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
         // skipping anything that lands between polls).
         if let Err(err) = advance_now_cursor(
             &mut cursor,
-            move || horizon_ref.resolve_now_cursor(address),
+            move || {
+                start_cursor::resolve_start_cursor(created_epoch - start_cursor::SIGNUP_MARGIN_SECS, move |c: Option<String>| async move {
+                    horizon_ref.payments_desc_page(address, c.as_deref(), start_cursor::SCAN_PAGE_LIMIT).await
+                })
+            },
             move |c: String| async move { cursor_key_ref.set(store_ref, &c).await },
         )
         .await
@@ -596,7 +613,7 @@ where
         return Ok(());
     }
     let resolved = resolve().await?;
-    tracing::info!(cursor = %resolved, "resolved 'now' cursor to current head");
+    tracing::info!(cursor = %resolved, "resolved initial cursor");
     *cursor = resolved.clone();
     if let Err(err) = persist(resolved).await {
         tracing::warn!(error = %err, "failed to persist initial cursor — will retry via next matched payment");

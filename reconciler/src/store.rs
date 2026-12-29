@@ -173,6 +173,16 @@ impl Store {
         Ok(SeedOutcome::Overwritten { merchant: Merchant { id, fee_bps }, previous_address: previous })
     }
 
+    /// Merchant signup time, Unix seconds (compared with Horizon's created_at
+    /// to pick a first cursor that can't skip a post-signup payment).
+    pub async fn merchant_created_epoch(&self, merchant_id: Uuid) -> Result<i64> {
+        let (epoch,): (i64,) = sqlx::query_as("SELECT EXTRACT(EPOCH FROM created_at)::bigint FROM merchants WHERE id = $1")
+            .bind(merchant_id)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(epoch)
+    }
+
     pub async fn find_merchant_by_stellar_address(&self, address: &str) -> Result<Option<Merchant>> {
         let row = sqlx::query_as::<_, (Uuid, i32)>(
             "SELECT id, fee_bps FROM merchants WHERE stellar_base_address = $1",
