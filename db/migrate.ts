@@ -8,9 +8,13 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pool } from 'pg';
+import { requireDatabaseUrl } from './database-url';
 
 const MIGRATIONS_DIR = join(__dirname, 'migrations');
-const pool = new Pool({ connectionString: process.env.DATABASE_URL ?? 'postgres:///konfirm_dev' });
+// No fallback URL — see database-url.ts. Constructing a Pool doesn't connect,
+// so importing this module from tests stays safe; main() checks the URL
+// before any command that touches a database.
+const pool = new Pool({ connectionString: process.env.DATABASE_URL });
 
 // Postgres refuses CREATE INDEX CONCURRENTLY inside a transaction block, and
 // CONCURRENTLY is the only way to index a hot table (payments, etc.) without
@@ -293,6 +297,7 @@ export async function down(
 
 async function main(): Promise<void> {
   const [, , cmd, arg] = process.argv;
+  if (cmd === 'up' || cmd === 'down') requireDatabaseUrl();
   if (cmd === 'up') {
     await up();
   } else if (cmd === 'down') {

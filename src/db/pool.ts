@@ -22,7 +22,15 @@ function envInt(name: string, fallback: number): number {
 // pg-pool's source, not assumed), not new "sensible" values — this must be
 // a no-op for any deployment that never sets these env vars.
 export const pool = new Pool({
-  connectionString: process.env.DATABASE_URL ?? 'postgres:///konfirm_dev',
+  // The local-dev fallback must never apply in production: a missing
+  // DATABASE_URL there is a misconfiguration, not a cue to guess.
+  connectionString:
+    process.env.DATABASE_URL ??
+    (process.env.NODE_ENV === 'production'
+      ? (() => {
+          throw new Error('DATABASE_URL must be set when NODE_ENV=production');
+        })()
+      : 'postgres:///konfirm_dev'),
   max: envInt('DB_POOL_MAX', 10),
   idleTimeoutMillis: envInt('DB_POOL_IDLE_TIMEOUT_MS', 10_000),
   connectionTimeoutMillis: envInt('DB_POOL_CONNECTION_TIMEOUT_MS', 0),

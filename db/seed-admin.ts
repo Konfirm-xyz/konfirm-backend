@@ -6,8 +6,9 @@
 import 'dotenv/config';
 import * as bcrypt from 'bcryptjs';
 import { Pool } from 'pg';
+import { requireDatabaseUrl } from './database-url';
 
-const pool = new Pool({ connectionString: process.env.DATABASE_URL ?? 'postgres:///konfirm_dev' });
+const pool = new Pool({ connectionString: requireDatabaseUrl() });
 
 async function main(): Promise<void> {
   const [, , rawEmail, password, ...nameParts] = process.argv;
