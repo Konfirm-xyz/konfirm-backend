@@ -216,8 +216,12 @@ export class PaymentsService {
       `SELECT p.id, p.muxed_id, p.amount_usdc, p.fee_usdc, p.net_usdc,
               -- amount_usdc/fee_usdc/net_usdc are USD-equivalent: for XLM/EURC the
               -- reconciler multiplied by fx_rate_to_usd. net_amount is what the
-              -- merchant actually received, in asset_code units (what the link asked for).
-              CASE WHEN p.fx_rate_to_usd IS NULL OR p.fx_rate_to_usd = 0 THEN p.net_usdc
+              -- merchant actually received, in asset_code units (what the link asked for):
+              -- the exact on-chain leg the reconciler stored in net_amount_raw (migration
+              -- 063). Rows recorded before that column fall back to dividing the USD value
+              -- back out, which can drift a stroop (1.25 XLM -> 1.2499998).
+              CASE WHEN p.net_amount_raw IS NOT NULL THEN p.net_amount_raw
+                   WHEN p.fx_rate_to_usd IS NULL OR p.fx_rate_to_usd = 0 THEN p.net_usdc
                    ELSE ROUND(p.net_usdc / p.fx_rate_to_usd, 7) END::text AS net_amount,
               p.fx_rate_to_usd::text AS fx_rate_to_usd,
               p.asset_code, p.payer_address, p.tx_hash, p.created_at,

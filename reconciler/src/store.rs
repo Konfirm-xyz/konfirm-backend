@@ -337,6 +337,10 @@ impl Store {
     // collection means gross/net here are the merchant's own leg, untouched
     // by whatever the fee leg did or didn't do: net_usdc is simply what the
     // merchant actually received, same as before this feature existed.
+    // `amount` is that leg in USD equivalent (leg * fx rate); `net_amount_raw`
+    // is the same leg exactly, in the payment's own asset (see
+    // money::asset_amount), stored so nothing has to divide the USD value
+    // back out by the rate and drift a stroop.
     #[allow(clippy::too_many_arguments)]
     pub async fn record_payment_if_new(
         &self,
@@ -347,6 +351,7 @@ impl Store {
         asset_code: &str,
         asset_issuer: Option<&str>,
         amount: &str,
+        net_amount_raw: Decimal,
         fee_usdc: Decimal,
         fee_paging_token: Option<&str>,
         fx_rate_to_usd: Option<Decimal>,
@@ -399,10 +404,11 @@ impl Store {
                     (merchant_id, link_id, muxed_id, muxed_address, payer_address,
                      asset_code, asset_issuer, amount_usdc, fee_usdc, net_usdc, fx_rate_to_usd,
                      channel, status, paging_token, tx_hash, ledger_sequence, fee_paging_token,
-                     flag_reason, fee_status, fee_owed_raw, fee_asset_code, fee_asset_issuer)
+                     flag_reason, fee_status, fee_owed_raw, fee_asset_code, fee_asset_issuer,
+                     net_amount_raw)
                  VALUES
                     ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                     'hosted_checkout', $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
+                     'hosted_checkout', $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22)
                  ON CONFLICT (paging_token) DO NOTHING
                  RETURNING id",
             )
@@ -427,6 +433,7 @@ impl Store {
             .bind(fee_owed_raw)
             .bind(fee_asset_code)
             .bind(fee_asset_issuer)
+            .bind(net_amount_raw)
             .fetch_optional(&self.pool)
             .await;
             match attempt {
@@ -752,10 +759,13 @@ mod db_tests {
                 "GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL",
                 "XLM",
                 None,
-                "1.0000000",
+                // 1.25 XLM at 0.1234567 USD/XLM: the USD column rounds, the
+                // asset column must not.
+                "0.1543209",
+                crate::money::asset_amount("1.25").unwrap(),
                 owed,
                 None,
-                None,
+                Some(Decimal::from_str("0.1234567").unwrap()),
                 &paging,
                 "owed-tx",
                 &verdict,
@@ -768,8 +778,8 @@ mod db_tests {
             .unwrap()
             .expect("a new paging token is inserted");
 
-        let row: (String, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT fee_status, fee_owed_raw::text, fee_asset_code FROM payments WHERE id = $1",
+        let row: (String, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+            "SELECT fee_status, fee_owed_raw::text, fee_asset_code, net_amount_raw::text FROM payments WHERE id = $1",
         )
         .bind(recorded.id)
         .fetch_one(&store.pool)
@@ -778,6 +788,7 @@ mod db_tests {
         assert_eq!(row.0, "owed");
         assert_eq!(row.1.as_deref(), Some("0.0100000"));
         assert_eq!(row.2.as_deref(), Some("XLM"));
+        assert_eq!(row.3.as_deref(), Some("1.2500000"));
 
         sqlx::query("DELETE FROM payments WHERE id = $1").bind(recorded.id).execute(&store.pool).await.unwrap();
         sqlx::query("DELETE FROM merchants WHERE id = $1").bind(merchant.id).execute(&store.pool).await.unwrap();
@@ -807,6 +818,7 @@ mod db_tests {
                 "USDC",
                 None,
                 "5.0000000",
+                Decimal::from_str("5.0000000").unwrap(),
                 Decimal::ZERO,
                 None,
                 None,
@@ -864,6 +876,7 @@ mod db_tests {
                         "XLM",
                         None,
                         "1.0000000",
+                        Decimal::from_str("1.0000000").unwrap(),
                         Decimal::ZERO,
                         None,
                         None,

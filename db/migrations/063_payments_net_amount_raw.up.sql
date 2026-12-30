@@ -1,0 +1,13 @@
+-- What the merchant actually received, in the payment's own asset units
+-- (asset_code), exactly as Horizon reported the merchant's leg (7 dp, one
+-- stroop = 0.0000001). Fee collection is additive — the platform fee is a
+-- separate payment op to the fee account — so the merchant's leg is both
+-- gross and net for the merchant; this is that leg, untouched.
+-- amount_usdc/net_usdc stay the USD equivalents (leg * fx_rate_to_usd).
+-- Before this column, GET /payments/mine recomputed the asset amount as
+-- ROUND(net_usdc / fx_rate_to_usd, 7), which drifts a stroop either way
+-- (1.25 XLM shown as 1.2499998). NULL on rows recorded before this column;
+-- the API falls back to the recomputed value only for those.
+-- (19,7) rather than the (18,7) of the *_usdc columns: a Stellar amount is an
+-- int64 of stroops, up to 922337203685.4775807 — 19 digits.
+ALTER TABLE payments ADD COLUMN IF NOT EXISTS net_amount_raw NUMERIC(19,7);

@@ -816,6 +816,10 @@ async fn poll_once(
         // a reason. A fee that was expected but absent is flagged, not held:
         // the merchant was paid in full.
         let raw_paid: rust_decimal::Decimal = raw_amount.parse().context("horizon returned a non-decimal payment amount")?;
+        // The merchant's leg, exactly, in the payment's own asset: what
+        // GET /payments/mine shows as net_amount. Parsed to whole stroops so
+        // a malformed or sub-stroop amount fails loudly instead of rounding.
+        let net_amount_raw = money::asset_amount(raw_amount).context("horizon returned a payment amount that is not a whole number of stroops")?;
         let link = match muxed_id {
             Some(id) => store.link_expectation(merchant.id, id).await?,
             None => None,
@@ -875,6 +879,7 @@ async fn poll_once(
                 &asset_code,
                 asset_issuer.as_deref(),
                 &usd_amount,
+                net_amount_raw,
                 fee_usdc,
                 fee_paging_token.as_deref(),
                 applied_rate,

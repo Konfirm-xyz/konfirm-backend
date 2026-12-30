@@ -71,6 +71,30 @@ pub fn parse_non_negative_decimal(raw: &str) -> Result<Decimal> {
     Decimal::from_str(&normalized).map_err(|e| anyhow!("not a non-negative decimal amount: {raw:?} ({e})"))
 }
 
+/// An on-chain amount string (Horizon reports asset units with 7 dp) as an
+/// exact count of stroops. Rejects anything that isn't a whole, non-negative
+/// number of stroops that fits Stellar's int64 amount — never rounds.
+pub fn amount_to_stroops(raw: &str) -> Result<i64> {
+    let value = parse_non_negative_decimal(raw)?;
+    let stroops = value
+        .checked_mul(Decimal::from(STROOPS))
+        .ok_or_else(|| anyhow!("amount out of range: {raw:?}"))?;
+    if !stroops.fract().is_zero() {
+        return Err(anyhow!("amount is finer than one stroop: {raw:?}"));
+    }
+    stroops.to_i64().ok_or_else(|| anyhow!("amount exceeds int64 stroops: {raw:?}"))
+}
+
+/// Stroops as an exact asset-unit decimal, always scale 7 ("1.2500000").
+pub fn stroops_to_amount(stroops: i64) -> Decimal {
+    Decimal::from_i128_with_scale(stroops as i128, 7)
+}
+
+/// An on-chain amount string normalised to an exact scale-7 decimal.
+pub fn asset_amount(raw: &str) -> Result<Decimal> {
+    amount_to_stroops(raw).map(stroops_to_amount)
+}
+
 /// The configured floor, in asset units. Unset or empty means no floor, which is
 /// today's behaviour. Anything else must parse, or the caller fails: a bad floor
 /// must never be silently read as zero. Matches `platformFeeFloor` in the backend.
@@ -145,6 +169,37 @@ mod tests {
 
     // The rejected inputs the backend throws on. Each entry must be refused by
     // at least one of its amount or floor, so a bad floor can't slip through.
+    #[test]
+    fn stroops_to_amount_is_exact_at_seven_places() {
+        assert_eq!(stroops_to_amount(1).to_string(), "0.0000001");
+        assert_eq!(stroops_to_amount(0).to_string(), "0.0000000");
+        assert_eq!(stroops_to_amount(12_500_000).to_string(), "1.2500000");
+        assert_eq!(stroops_to_amount(i64::MAX).to_string(), "922337203685.4775807");
+    }
+
+    #[test]
+    fn asset_amount_round_trips_horizon_strings_exactly() {
+        assert_eq!(asset_amount("1.2500000").unwrap().to_string(), "1.2500000");
+        assert_eq!(asset_amount("1.25").unwrap().to_string(), "1.2500000");
+        assert_eq!(asset_amount("0.0000001").unwrap().to_string(), "0.0000001");
+        assert_eq!(amount_to_stroops("0.0000001").unwrap(), 1);
+        assert_eq!(amount_to_stroops("922337203685.4775807").unwrap(), i64::MAX);
+        assert_eq!(asset_amount("922337203685.4775807").unwrap().to_string(), "922337203685.4775807");
+        assert_eq!(asset_amount("100").unwrap().to_string(), "100.0000000");
+    }
+
+    #[test]
+    fn asset_amount_rejects_sub_stroop_negative_overflow_and_garbage() {
+        assert!(amount_to_stroops("0.00000001").is_err()); // finer than a stroop
+        assert!(amount_to_stroops("1.25000001").is_err());
+        assert!(amount_to_stroops("922337203685.4775808").is_err()); // int64 + 1
+        assert!(amount_to_stroops("99999999999999999999999").is_err());
+        assert!(amount_to_stroops("-1.0").is_err());
+        assert!(amount_to_stroops("").is_err());
+        assert!(amount_to_stroops("1e7").is_err());
+        assert!(amount_to_stroops("abc").is_err());
+    }
+
     #[test]
     fn rejected_inputs_are_rejected() {
         let file: serde_json::Value =
