@@ -288,6 +288,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
     // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
     money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
+    store.assert_schema_ready().await?;
     let horizon = HorizonClient::new(&horizon_url());
 
     let merchant = store
@@ -350,6 +351,7 @@ async fn watch_all(interval_secs: u64) -> Result<()> {
     // Fail fast on a malformed PLATFORM_FEE_FLOOR, before any payment is recorded.
     money::configured_floor()?;
     let store = Store::connect(&database_url()).await?;
+    store.assert_schema_ready().await?;
     spawn_liveness_watchdog();
 
     // One-time legacy-cursor migration, and only for the specific merchant
@@ -819,7 +821,8 @@ async fn poll_once(
         // The merchant's leg, exactly, in the payment's own asset: what
         // GET /payments/mine shows as net_amount. Parsed to whole stroops so
         // a malformed or sub-stroop amount fails loudly instead of rounding.
-        let net_amount_raw = money::asset_amount(raw_amount).context("horizon returned a payment amount that is not a whole number of stroops")?;
+        // Display-only exact value; never blocks recording (NULL falls back in the API).
+        let net_amount_raw = money::exact_asset_amount_or_none(raw_amount);
         let link = match muxed_id {
             Some(id) => store.link_expectation(merchant.id, id).await?,
             None => None,

@@ -95,6 +95,19 @@ pub fn asset_amount(raw: &str) -> Result<Decimal> {
     amount_to_stroops(raw).map(stroops_to_amount)
 }
 
+/// `asset_amount` for the recording path: `None` (logged) instead of an error,
+/// so an unexpected amount string never stops a payment being recorded. The
+/// column is display-only and the API falls back when it is NULL.
+pub fn exact_asset_amount_or_none(raw: &str) -> Option<Decimal> {
+    match asset_amount(raw) {
+        Ok(v) => Some(v),
+        Err(err) => {
+            tracing::warn!(raw_amount = raw, error = %err, "could not derive exact asset amount; recording net_amount_raw as NULL");
+            None
+        }
+    }
+}
+
 /// The configured floor, in asset units. Unset or empty means no floor, which is
 /// today's behaviour. Anything else must parse, or the caller fails: a bad floor
 /// must never be silently read as zero. Matches `platformFeeFloor` in the backend.
@@ -175,6 +188,15 @@ mod tests {
         assert_eq!(stroops_to_amount(0).to_string(), "0.0000000");
         assert_eq!(stroops_to_amount(12_500_000).to_string(), "1.2500000");
         assert_eq!(stroops_to_amount(i64::MAX).to_string(), "922337203685.4775807");
+    }
+
+    #[test]
+    fn exact_asset_amount_or_none_never_errors() {
+        assert_eq!(exact_asset_amount_or_none("1.25").unwrap().to_string(), "1.2500000");
+        assert_eq!(exact_asset_amount_or_none("1.25000000").unwrap().to_string(), "1.2500000");
+        assert_eq!(exact_asset_amount_or_none("0.00000001"), None);
+        assert_eq!(exact_asset_amount_or_none("abc"), None);
+        assert_eq!(exact_asset_amount_or_none("-1"), None);
     }
 
     #[test]

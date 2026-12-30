@@ -104,6 +104,26 @@ fn resolve_effective_fee_bps(
 }
 
 impl Store {
+    /// Columns this binary writes that arrive via backend migrations. Refuse to
+    /// poll until they exist, so a reconciler deployed ahead of its migration
+    /// (or left running after a rollback) fails loudly at startup instead of
+    /// failing every payment insert.
+    pub async fn assert_schema_ready(&self) -> Result<()> {
+        let present: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                             WHERE table_schema = current_schema()
+                               AND table_name = 'payments' AND column_name = 'net_amount_raw')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !present {
+            return Err(anyhow::anyhow!(
+                "payments.net_amount_raw is missing: run the backend migrations (063) before starting the reconciler"
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn connect(database_url: &str) -> Result<Self> {
         // Without these, a Postgres-side stall (lock contention, a half-open
         // TCP connection) blocks a store.* .await forever inside a
@@ -351,7 +371,7 @@ impl Store {
         asset_code: &str,
         asset_issuer: Option<&str>,
         amount: &str,
-        net_amount_raw: Decimal,
+        net_amount_raw: Option<Decimal>,
         fee_usdc: Decimal,
         fee_paging_token: Option<&str>,
         fx_rate_to_usd: Option<Decimal>,
@@ -741,6 +761,20 @@ mod db_tests {
     // schema can check.
     #[tokio::test]
     #[ignore]
+    async fn schema_check_requires_net_amount_raw() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL explicitly");
+        let store = Store::connect(&url).await.unwrap();
+        store.assert_schema_ready().await.expect("migrated schema passes");
+        // Rename inside a transaction-free pair so the column is restored even
+        // though the check reads through the pool.
+        sqlx::query("ALTER TABLE payments RENAME COLUMN net_amount_raw TO net_amount_raw_hidden").execute(&store.pool).await.unwrap();
+        let err = store.assert_schema_ready().await;
+        sqlx::query("ALTER TABLE payments RENAME COLUMN net_amount_raw_hidden TO net_amount_raw").execute(&store.pool).await.unwrap();
+        assert!(err.unwrap_err().to_string().contains("net_amount_raw is missing"));
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn records_an_owed_fee_with_its_asset() {
         let url = std::env::var("TEST_DATABASE_URL").unwrap_or_else(|_| "postgres:///konfirm_test".to_string());
         let store = Store::connect(&url).await.unwrap();
@@ -762,7 +796,7 @@ mod db_tests {
                 // 1.25 XLM at 0.1234567 USD/XLM: the USD column rounds, the
                 // asset column must not.
                 "0.1543209",
-                crate::money::asset_amount("1.25").unwrap(),
+                Some(crate::money::asset_amount("1.25").unwrap()),
                 owed,
                 None,
                 Some(Decimal::from_str("0.1234567").unwrap()),
@@ -818,7 +852,7 @@ mod db_tests {
                 "USDC",
                 None,
                 "5.0000000",
-                Decimal::from_str("5.0000000").unwrap(),
+                Some(Decimal::from_str("5.0000000").unwrap()),
                 Decimal::ZERO,
                 None,
                 None,
@@ -876,7 +910,7 @@ mod db_tests {
                         "XLM",
                         None,
                         "1.0000000",
-                        Decimal::from_str("1.0000000").unwrap(),
+                        Some(Decimal::from_str("1.0000000").unwrap()),
                         Decimal::ZERO,
                         None,
                         None,
