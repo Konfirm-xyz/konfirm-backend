@@ -38,7 +38,11 @@ async function bootstrap() {
   // bufferLogs holds anything logged before the pino logger takes over
   // (below) and replays it through pino instead of dropping it or falling
   // back to Nest's plain console logger for just those first few lines.
-  const app = await NestFactory.create(AppModule, { bufferLogs: true });
+  // abortOnError: false makes a module-init failure reject here instead of
+  // Nest exiting itself while the error sits in the unflushed log buffer
+  // (which looked like a clean exit 0 with no output). The catch on
+  // bootstrap() below prints it and exits non-zero.
+  const app = await NestFactory.create(AppModule, { bufferLogs: true, abortOnError: false });
   app.useLogger(app.get(Logger));
   // Turns SIGTERM/SIGINT into app.close(), which runs the OnApplicationShutdown
   // hooks (cron stop, drain, pool.end) instead of killing in-flight work.
@@ -111,4 +115,10 @@ async function bootstrap() {
     console.log(`Swagger UI available at http://localhost:${port}/api-docs`);
   }
 }
-bootstrap();
+bootstrap().catch((err: unknown) => {
+  // Startup failed (bad config, missing key, DB unreachable): say so and
+  // exit non-zero so the host marks the deploy failed instead of "exited 0".
+  // eslint-disable-next-line no-console
+  console.error('konfirm-backend failed to start:', err instanceof Error ? err.message : err);
+  process.exit(1);
+});
