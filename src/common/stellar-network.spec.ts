@@ -91,3 +91,31 @@ describe('stellar network config', () => {
     expect(() => assertNetworkReady('testnet', { TREASURY_SIGNERS: `${ACCOUNT}, ${ACCOUNT}` })).not.toThrow();
   });
 });
+
+describe('Horizon and RPC URLs from the environment', () => {
+  const load = (env: Record<string, string>) => {
+    const saved = { ...process.env };
+    Object.assign(process.env, env);
+    try {
+      let mod: typeof import('./stellar-network') | undefined;
+      jest.isolateModules(() => {
+        mod = require('./stellar-network');
+      });
+      return mod!;
+    } finally {
+      process.env = saved;
+    }
+  };
+
+  it('treats an empty HORIZON_URL / SOROBAN_RPC_URL (as copied from .env.example) as unset', () => {
+    const mod = load({ STELLAR_NETWORK: 'testnet', HORIZON_URL: '', SOROBAN_RPC_URL: '' });
+    expect(mod.HORIZON_URL).toBe('https://horizon-testnet.stellar.org');
+    expect(mod.RPC_URL).toMatch(/^https:\/\//);
+  });
+
+  it('still honours an explicit override', () => {
+    const mod = load({ STELLAR_NETWORK: 'testnet', HORIZON_URL: 'https://example.test', SOROBAN_RPC_URL: 'https://rpc.example.test' });
+    expect(mod.HORIZON_URL).toBe('https://example.test');
+    expect(mod.RPC_URL).toBe('https://rpc.example.test');
+  });
+});

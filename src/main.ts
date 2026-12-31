@@ -106,7 +106,7 @@ async function bootstrap() {
     });
   }
 
-  const port = process.env.PORT ?? 3001;
+  const port = process.env.PORT || 3001; // empty (as in .env.example) means unset
   await app.listen(port);
   // eslint-disable-next-line no-console
   console.log(`konfirm-backend listening on :${port}`);

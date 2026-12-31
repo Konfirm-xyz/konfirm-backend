@@ -105,8 +105,9 @@ export const ENV_NAMES = {
 
 const pick = (envName: string, fallback: string | undefined): string | undefined => process.env[envName] || fallback;
 
-export const HORIZON_URL: string = process.env.HORIZON_URL ?? PRESET.horizonUrl;
-export const RPC_URL: string = process.env.SOROBAN_RPC_URL ?? PRESET.rpcUrl;
+// `||`, not `??`: an empty value (as copied from .env.example) means unset.
+export const HORIZON_URL: string = process.env.HORIZON_URL || PRESET.horizonUrl;
+export const RPC_URL: string = process.env.SOROBAN_RPC_URL || PRESET.rpcUrl;
 export const NETWORK_PASSPHRASE: string = PRESET.passphrase;
 export const NETWORK_CAIP2 = PRESET.caip2;
 
