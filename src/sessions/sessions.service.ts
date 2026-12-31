@@ -11,7 +11,7 @@ export class SessionsService {
   async statusFor(linkId: string, muxedId: string) {
     if (!isUuid(linkId)) throw new NotFoundException('session not found');
     const { rows } = await pool.query(
-      `SELECT p.amount_usdc, p.asset_code, p.tx_hash, p.created_at
+      `SELECT p.amount_usdc, p.net_amount_raw::text AS net_amount, p.asset_code, p.tx_hash, p.created_at
        FROM link_sessions ls
        LEFT JOIN payments p ON p.merchant_id = ls.merchant_id AND p.muxed_id = ls.muxed_id
          -- The session's own payment; extra sends to the same address are
@@ -26,7 +26,11 @@ export class SessionsService {
     return {
       confirmed: true,
       payment: {
+        // amount_usdc is the USD equivalent (leg * fx rate), not asset units.
+        // net_amount is the exact on-chain leg in asset_code units (migration
+        // 063); null on payments recorded before that column existed.
         amount_usdc: row.amount_usdc,
+        net_amount: row.net_amount ?? null,
         asset_code: row.asset_code,
         tx_hash: row.tx_hash,
         created_at: row.created_at,

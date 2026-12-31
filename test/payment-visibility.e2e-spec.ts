@@ -52,8 +52,8 @@ describe('payment visibility (e2e)', () => {
     // Stands in for the reconciler recording a matched payment.
     await pool.query(
       `INSERT INTO payments (merchant_id, link_id, muxed_id, muxed_address, payer_address,
-          asset_code, amount_usdc, fee_usdc, net_usdc, channel, status, paging_token, tx_hash, ledger_sequence)
-       SELECT id, $2::uuid, $3::bigint, $4, $5, 'USDC', 10, 0, 10, 'hosted_checkout', 'paid', $6, $7, 1
+          asset_code, amount_usdc, fee_usdc, net_usdc, channel, status, paging_token, tx_hash, ledger_sequence, net_amount_raw)
+       SELECT id, $2::uuid, $3::bigint, $4, $5, 'USDC', 10, 0, 10, 'hosted_checkout', 'paid', $6, $7, 1, 10
        FROM merchants WHERE email = $1`,
       [emailA, linkA, muxedA, addressA, addressB, `vis-paging-${stamp}`, `vis-tx-${stamp}`],
     );
@@ -101,6 +101,18 @@ describe('payment visibility (e2e)', () => {
     expect(res.body.payment.tx_hash).toBe(`vis-tx-${stamp}`);
     expect(res.body.payment).not.toHaveProperty('payer_address');
     expect(res.body.payment).not.toHaveProperty('status');
+    expect(res.body.payment.net_amount).toBe('10.0000000');
+  });
+
+  it('returns net_amount null for a payment recorded before migration 063', async () => {
+    await pool.query('UPDATE payments SET net_amount_raw = NULL WHERE tx_hash = $1', [`vis-tx-${stamp}`]);
+    try {
+      const res = await request(app.getHttpServer()).get(`/links/${linkA}/sessions/${muxedA}`).expect(200);
+      expect(res.body.confirmed).toBe(true);
+      expect(res.body.payment.net_amount).toBeNull();
+    } finally {
+      await pool.query('UPDATE payments SET net_amount_raw = 10 WHERE tx_hash = $1', [`vis-tx-${stamp}`]);
+    }
   });
 
   it('reports a reserved-but-unpaid session as not confirmed', async () => {
