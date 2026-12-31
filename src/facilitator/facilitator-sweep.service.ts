@@ -22,6 +22,7 @@ import { USDC_SAC_ID, TREASURY_CONTRACT_ID } from '../common/stellar-network';
 import { toStroops, fromStroops } from '../common/money-rules';
 import { FACILITATOR_SWEEP_LOCK_KEY as SWEEP_LOCK_KEY } from '../common/advisory-lock-keys';
 import { runCronJob } from '../observability/cron-job';
+import { resolveAfterExpiry, SWEEP_TX_TIMEOUT_SECS, type ExpiredTransferOutcome } from './sweep-outcome';
 
 // USDC's SAC (SEP-41 token contract) on testnet -- same address
 // admin-treasury.service.ts and @x402/stellar's own ExactStellarScheme use.
@@ -35,6 +36,17 @@ const STROOPS_PER_UNIT = 10_000_000;
 interface SacTokenContract {
   balance(args: { id: string }, options?: MethodOptions): Promise<AssembledTransaction<bigint>>;
 }
+
+/** outcomeUnknown: the transfer may have been applied (sent, but neither
+ * SUCCESS nor FAILED was observed) -- its spend reservation must be kept. */
+type SweepTransferResult = {
+  success: boolean;
+  transaction?: string;
+  errorReason?: string;
+  outcomeUnknown?: boolean;
+  /** The transaction's time bound (unix seconds), when it was built. */
+  maxTime?: number;
+};
 
 let clientPromise: Promise<Client & SacTokenContract> | null = null;
 function getUsdcClient(publicKey: string): Promise<Client & SacTokenContract> {
@@ -128,30 +140,54 @@ export class FacilitatorSweepService {
     }
     const sweepUsdc = fromStroops(sweepStroops);
 
-    // Submit first, then record spend only once the transfer is known to
-    // have succeeded. Recording before submission meant a failed/timed-out
-    // transfer still consumed real cap budget for money that never moved,
-    // eventually halting all sweeps under sustained RPC flakiness. The cap
-    // check still runs (and can still halt) -- it just runs against the
-    // amount we're about to move, and only counts it if it actually moved.
-    const result = await this.submitTransfer(signer.address, sweepStroops);
-    if (!result.success) {
-      this.logger.error(`sweep transfer failed: ${result.errorReason}`);
-      return;
-    }
-
+    // Reserve against the daily cap BEFORE submitting: an over-cap sweep is
+    // never signed or sent. The guard halts signing and records why; the
+    // balance stays put, so the next run (after an admin resumes) retries.
+    // A definite failure releases the reservation so RPC flakiness can't
+    // burn the cap (#82); an unknown outcome keeps it (fail closed).
+    let reservationId: string;
     try {
-      await this.spendGuard.checkAndRecordSpend(parseFloat(sweepUsdc), 'sweep', TREASURY_CONTRACT_ID);
+      reservationId = await this.spendGuard.checkAndRecordSpend(parseFloat(sweepUsdc), 'sweep', TREASURY_CONTRACT_ID);
     } catch (err) {
       if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) {
-        // The transfer already landed, so the money moved regardless -- log
-        // loudly so an operator can reconcile, but don't pretend it didn't.
-        this.logger.error(
-          `sweep transfer ${result.transaction} succeeded but spend guard rejected recording: ${err.message}`,
-        );
+        this.logger.error(`sweep of ${sweepUsdc} USDC not submitted: ${err.message}`);
         return;
       }
       throw err;
+    }
+
+    let result: SweepTransferResult;
+    try {
+      result = await this.submitTransfer(signer.address, sweepStroops);
+    } catch (err) {
+      // submitTransfer catches everything from building the transaction
+      // onward, so a throw here happened before anything was sent.
+      await this.spendGuard.releaseSpend(reservationId, `sweep not submitted: ${err}`);
+      throw err;
+    }
+    if (!result.success) {
+      if (result.outcomeUnknown) {
+        // Wait out the transaction's time bound, then ask once more: after
+        // that it either landed or never can.
+        const outcome: ExpiredTransferOutcome =
+          result.transaction && result.maxTime ? await this.confirmAfterExpiry(result.transaction, result.maxTime) : 'unknown';
+        if (outcome === 'landed') {
+          this.logger.log(`swept ${sweepUsdc} USDC to treasury ${TREASURY_CONTRACT_ID} (confirmed late): ${result.transaction}`);
+          return;
+        }
+        if (outcome === 'not_applied') {
+          await this.spendGuard.releaseSpend(reservationId, `sweep transfer ${result.transaction} expired without landing`);
+          return;
+        }
+        this.logger.error(
+          `sweep transfer ${result.transaction ?? '(no hash)'} outcome unknown (${result.errorReason}) -- ` +
+            `keeping the ${sweepUsdc} USDC spend reservation ${reservationId}; reconcile against the ledger`,
+        );
+        return;
+      }
+      this.logger.error(`sweep transfer failed: ${result.errorReason}`);
+      await this.spendGuard.releaseSpend(reservationId, `sweep transfer failed: ${result.errorReason}`);
+      return;
     }
 
     this.logger.log(
@@ -170,7 +206,7 @@ export class FacilitatorSweepService {
   private async submitTransfer(
     fromAddress: string,
     amountStroops: bigint,
-  ): Promise<{ success: boolean; transaction?: string; errorReason?: string }> {
+  ): Promise<SweepTransferResult> {
     const server = new rpc.Server(RPC_URL);
     const signer = await getFacilitatorSigner();
     const contract = new Contract(USDC_SAC_ID);
@@ -182,10 +218,11 @@ export class FacilitatorSweepService {
 
     return withFacilitatorSubmissionLock(async () => {
       let sentHash: string;
+      let maxTime = 0;
       try {
         const account = await server.getAccount(signer.address);
         const tx = new TransactionBuilder(account, { fee: BASE_FEE, networkPassphrase: NETWORK_PASSPHRASE })
-          .setTimeout(60)
+          .setTimeout(SWEEP_TX_TIMEOUT_SECS)
           .addOperation(contract.call('transfer', ...args))
           .build();
 
@@ -207,6 +244,7 @@ export class FacilitatorSweepService {
         let prepared;
         try {
           prepared = await server.prepareTransaction(tx);
+          maxTime = Number(prepared.timeBounds?.maxTime ?? 0);
         } catch (err) {
           this.logger.error(`sweep simulation/preparation failed: ${err}`);
           return { success: false, errorReason: 'sweep_simulation_failed' };
@@ -220,7 +258,24 @@ export class FacilitatorSweepService {
         }
 
         const txToSubmit = TransactionBuilder.fromXDR(signedTxXdr, NETWORK_PASSPHRASE);
-        const sendResult = await server.sendTransaction(txToSubmit);
+        let sendResult: rpc.Api.SendTransactionResponse;
+        try {
+          sendResult = await server.sendTransaction(txToSubmit);
+        } catch (err) {
+          // The request may have reached the network before it errored.
+          this.logger.error(`sweep submission outcome unknown: ${err}`);
+          return {
+            success: false,
+            transaction: Buffer.from(txToSubmit.hash()).toString('hex'),
+            errorReason: 'sweep_submission_unknown',
+            outcomeUnknown: true,
+            maxTime,
+          };
+        }
+        if (sendResult.status === 'DUPLICATE') {
+          // This exact transaction is already known to the network: it may land.
+          return { success: false, transaction: sendResult.hash, errorReason: 'sweep_submission_duplicate', outcomeUnknown: true, maxTime };
+        }
         if (sendResult.status !== 'PENDING') {
           return { success: false, errorReason: 'sweep_submission_failed' };
         }
@@ -230,8 +285,12 @@ export class FacilitatorSweepService {
         return { success: false, errorReason: 'sweep_failed' };
       }
 
-      return this.pollForTransaction(server, sentHash);
+      return { ...(await this.pollForTransaction(server, sentHash)), maxTime };
     });
+  }
+
+  private confirmAfterExpiry(txHash: string, maxTime: number): Promise<ExpiredTransferOutcome> {
+    return resolveAfterExpiry(new rpc.Server(RPC_URL), txHash, maxTime);
   }
 
   private async pollForTransaction(
@@ -239,7 +298,7 @@ export class FacilitatorSweepService {
     txHash: string,
     maxAttempts = 15,
     delayMs = 1000,
-  ): Promise<{ success: boolean; transaction: string; errorReason?: string }> {
+  ): Promise<SweepTransferResult> {
     for (let i = 0; i < maxAttempts; i++) {
       try {
         const result = await server.getTransaction(txHash);
@@ -254,6 +313,7 @@ export class FacilitatorSweepService {
       }
       await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
-    return { success: false, transaction: txHash, errorReason: 'transaction_timeout' };
+    // Not seen as SUCCESS or FAILED yet: it may still land.
+    return { success: false, transaction: txHash, errorReason: 'transaction_timeout', outcomeUnknown: true };
   }
 }

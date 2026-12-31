@@ -97,7 +97,14 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
     if (configError) this.logger.error(`facilitator spend cap misconfigured: ${configError}`);
   }
 
-  async checkAndRecordSpend(amountUsdc: number, operation: string, reference?: string): Promise<void> {
+  /**
+   * Checks the daily cap and, if this amount fits, reserves it by writing
+   * the spend-log row -- all under one advisory-locked transaction, so two
+   * concurrent callers can never both fit under the cap. Call this BEFORE
+   * submitting the transfer; returns the reservation id to pass to
+   * releaseSpend() if the transfer then definitely did not happen.
+   */
+  async checkAndRecordSpend(amountUsdc: number, operation: string, reference?: string): Promise<string> {
     // Defense at this function's own boundary: a negative or NaN amount would
     // silently lower the recorded daily total and undermine the cap.
     if (!Number.isFinite(amountUsdc) || amountUsdc < 0) {
@@ -149,19 +156,50 @@ export class FacilitatorSpendGuardService implements OnModuleInit {
         );
       }
 
-      await client.query('INSERT INTO facilitator_spend_log (amount_usdc, operation, reference) VALUES ($1, $2, $3)', [
-        amountUsdc,
-        operation,
-        reference ?? null,
-      ]);
+      const inserted = await client.query<{ id: string }>(
+        'INSERT INTO facilitator_spend_log (amount_usdc, operation, reference) VALUES ($1, $2, $3) RETURNING id',
+        [amountUsdc, operation, reference ?? null],
+      );
       await client.query('COMMIT');
       transactionOpen = false;
+      return inserted.rows[0].id;
     } catch (err) {
       if (transactionOpen) await client.query('ROLLBACK').catch(() => undefined);
       if (err instanceof FacilitatorHalted || err instanceof FacilitatorSpendCapExceeded) throw err;
       throw new Error(`facilitator spend guard: could not read or record spend state, refusing to sign (fail closed): ${err}`);
     } finally {
       client.release();
+    }
+  }
+
+  /**
+   * Returns a reservation made by checkAndRecordSpend() to the day's budget.
+   * Only for a transfer that definitely did not move money (rejected before
+   * or at submission, or failed on-chain). An outcome that is unknown (e.g.
+   * confirmation timed out) must keep its reservation -- counting money that
+   * may have moved is the fail-closed side. Idempotent: releasing an id twice
+   * deletes nothing the second time. Never throws; a failed release leaves
+   * the reservation counted (over-counts, never under-counts).
+   */
+  async releaseSpend(reservationId: string, reason: string): Promise<boolean> {
+    try {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        await client.query('SELECT pg_advisory_xact_lock($1)', [SPEND_GUARD_LOCK_KEY]);
+        const { rowCount } = await client.query('DELETE FROM facilitator_spend_log WHERE id = $1', [reservationId]);
+        await client.query('COMMIT');
+        if (rowCount) this.logger.warn(`released spend reservation ${reservationId}: ${reason}`);
+        return (rowCount ?? 0) > 0;
+      } catch (err) {
+        await client.query('ROLLBACK').catch(() => undefined);
+        throw err;
+      } finally {
+        client.release();
+      }
+    } catch (err) {
+      this.logger.error(`could not release spend reservation ${reservationId} (${reason}); it stays counted: ${err}`);
+      return false;
     }
   }
 

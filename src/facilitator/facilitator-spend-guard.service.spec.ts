@@ -170,4 +170,64 @@ describe('FacilitatorSpendGuardService', () => {
     }
     expect((await guard.status()).spentTodayUsdc).toBe(10);
   });
+  describe('reservations (checked and recorded before a transfer is submitted)', () => {
+    it('returns the id of the reserved spend-log row', async () => {
+      process.env.FACILITATOR_DAILY_SPEND_CAP_USDC = '100';
+      const id = await guard.checkAndRecordSpend(30, 'sweep', 'tx-1');
+      const { rows } = await pool.query('SELECT amount_usdc::text, operation FROM facilitator_spend_log WHERE id = $1', [id]);
+      expect(rows).toEqual([{ amount_usdc: '30', operation: 'sweep' }]);
+    });
+
+    it('releaseSpend() returns the reserved amount to the daily budget, once', async () => {
+      process.env.FACILITATOR_DAILY_SPEND_CAP_USDC = '100';
+      const id = await guard.checkAndRecordSpend(80, 'sweep', 'tx-1');
+      await expect(guard.releaseSpend(id, 'submit failed')).resolves.toBe(true);
+      // A second release (double run) deletes nothing and counts nothing.
+      await expect(guard.releaseSpend(id, 'submit failed')).resolves.toBe(false);
+      expect((await guard.status()).spentTodayUsdc).toBe(0);
+      // The released budget is usable again without breaching the cap.
+      await guard.checkAndRecordSpend(80, 'sweep', 'tx-2');
+      expect((await guard.status()).halted).toBe(false);
+    });
+
+    it('releaseSpend() only removes its own reservation', async () => {
+      process.env.FACILITATOR_DAILY_SPEND_CAP_USDC = '100';
+      const keep = await guard.checkAndRecordSpend(20, 'sweep', 'tx-1');
+      const drop = await guard.checkAndRecordSpend(30, 'fee-sweep', 'tx-2');
+      await guard.releaseSpend(drop, 'submit failed');
+      const { rows } = await pool.query<{ id: string }>('SELECT id FROM facilitator_spend_log');
+      expect(rows.map((r) => r.id)).toEqual([keep]);
+    });
+
+    it('releaseSpend() never throws on a bad id; nothing is released', async () => {
+      process.env.FACILITATOR_DAILY_SPEND_CAP_USDC = '100';
+      await guard.checkAndRecordSpend(20, 'sweep', 'tx-1');
+      await expect(guard.releaseSpend('not-a-uuid', 'x')).resolves.toBe(false);
+      expect((await guard.status()).spentTodayUsdc).toBe(20);
+    });
+  });
+
+  describe('daily window rollover at midnight UTC', () => {
+    const utcMidnightSql = "date_trunc('day', NOW() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'";
+
+    it('does not count spend from just before midnight UTC against today', async () => {
+      process.env.FACILITATOR_DAILY_SPEND_CAP_USDC = '100';
+      await pool.query(
+        `INSERT INTO facilitator_spend_log (amount_usdc, operation, created_at)
+         VALUES (100, 'sweep', ${utcMidnightSql} - interval '1 millisecond')`,
+      );
+      expect((await guard.status()).spentTodayUsdc).toBe(0);
+      await expect(guard.checkAndRecordSpend(100, 'sweep', 'tx-today')).resolves.toEqual(expect.any(String));
+      expect((await guard.status()).halted).toBe(false);
+    });
+
+    it('counts spend from exactly midnight UTC against today', async () => {
+      process.env.FACILITATOR_DAILY_SPEND_CAP_USDC = '100';
+      await pool.query(
+        `INSERT INTO facilitator_spend_log (amount_usdc, operation, created_at) VALUES (100, 'sweep', ${utcMidnightSql})`,
+      );
+      expect((await guard.status()).spentTodayUsdc).toBe(100);
+      await expect(guard.checkAndRecordSpend(0.01, 'sweep', 'tx-today')).rejects.toThrow(FacilitatorSpendCapExceeded);
+    });
+  });
 });
