@@ -47,7 +47,8 @@ export class SessionsService {
   async reserve(linkId: string, muxedId: string) {
     if (!isUuid(linkId)) throw new NotFoundException('link not found');
     const link = await pool.query(
-      `SELECT l.id, l.merchant_id, l.active, l.expires_at, m.status AS merchant_status
+      `SELECT l.id, l.merchant_id, l.active, l.expires_at, m.status AS merchant_status,
+              m.stellar_base_address
        FROM links l JOIN merchants m ON m.id = l.merchant_id
        WHERE l.id = $1`,
       [linkId],
@@ -59,15 +60,38 @@ export class SessionsService {
     assertLinkPayable(link.rows[0]);
 
     const merchantId = link.rows[0].merchant_id;
+    const address: string | null = link.rows[0].stellar_base_address;
+    const client = await pool.connect();
     try {
-      const { rows } = await pool.query(
+      await client.query('BEGIN');
+      // The reconciler attributes a payment by (payout address, muxed id),
+      // and more than one merchant row can carry the same address. An id
+      // reserved by any merchant at this address is taken, so a payment maps
+      // to exactly one session. The lock serializes reservations per address
+      // so two concurrent requests can't both pass the check.
+      if (address) {
+        await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [`link_sessions:${address}`]);
+        const taken = await client.query(
+          `SELECT 1 FROM merchants m
+           JOIN link_sessions ls ON ls.merchant_id = m.id AND ls.muxed_id = $2
+           WHERE m.stellar_base_address = $1
+           LIMIT 1`,
+          [address, muxedId],
+        );
+        if (taken.rows.length > 0) {
+          throw new ConflictException('muxed_id already reserved — client should regenerate the nonce');
+        }
+      }
+      const { rows } = await client.query(
         `INSERT INTO link_sessions (link_id, merchant_id, muxed_id)
          VALUES ($1, $2, $3)
          RETURNING id, link_id, merchant_id, muxed_id, created_at`,
         [linkId, merchantId, muxedId],
       );
+      await client.query('COMMIT');
       return rows[0];
     } catch (err: any) {
+      await client.query('ROLLBACK').catch(() => undefined);
       // UNIQUE(merchant_id, muxed_id) — the collision this catches is the
       // one pressure-tested in the redesign memo: astronomically unlikely
       // at 64-bit random-nonce scale, but if it ever fires the correct
@@ -77,6 +101,8 @@ export class SessionsService {
         throw new ConflictException('muxed_id already reserved for this merchant — client should regenerate the nonce');
       }
       throw err;
+    } finally {
+      client.release();
     }
   }
 }
