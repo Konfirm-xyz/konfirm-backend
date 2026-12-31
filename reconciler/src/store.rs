@@ -73,6 +73,16 @@ pub struct RecordedPayment {
     pub link_id: Option<Uuid>,
 }
 
+/// Which merchant a payment belongs to, decided by the payment itself and
+/// never by which watcher happened to see it. See `Store::payment_owner`.
+#[derive(Debug, Clone)]
+pub struct PaymentOwner {
+    pub merchant: Merchant,
+    /// True when a checkout session (link_sessions row) reserved this
+    /// payment's muxed id under a merchant paid at this address.
+    pub session_matched: bool,
+}
+
 /// The partial unique index allowing one primary payment per session
 /// (db/migrations/026_payments_duplicate_session.up.sql). Matched by name,
 /// so a 23505 on any *other* constraint still surfaces as an error.
@@ -205,12 +215,66 @@ impl Store {
 
     pub async fn find_merchant_by_stellar_address(&self, address: &str) -> Result<Option<Merchant>> {
         let row = sqlx::query_as::<_, (Uuid, i32)>(
-            "SELECT id, fee_bps FROM merchants WHERE stellar_base_address = $1",
+            "SELECT id, fee_bps FROM merchants WHERE stellar_base_address = $1
+             ORDER BY created_at ASC, id ASC LIMIT 1",
         )
         .bind(address)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(id, fee_bps)| Merchant { id, fee_bps }))
+    }
+
+    /// Attributes a payment to a merchant from the payment itself.
+    ///
+    /// Several merchant rows can carry the same `stellar_base_address` (the
+    /// address is not unique, and nothing proves ownership at signup yet), so
+    /// the merchant whose watcher saw the payment says nothing about whose it
+    /// is. Instead:
+    ///
+    /// 1. With a session id (memo id or muxed destination), the checkout
+    ///    session that reserved that id under a merchant paid at this address
+    ///    owns the payment. The backend refuses to reserve an id already
+    ///    reserved at the same address, so there is normally one match; for
+    ///    rows that predate that check, the earliest reservation wins (a
+    ///    reservation always precedes its payment, so a later one cannot be
+    ///    the payer's).
+    /// 2. With no session id, or one no session reserved, the payment is
+    ///    held under the address's oldest registered merchant, preferring
+    ///    non-suspended ones. Oldest, not newest, so registering the same
+    ///    address later can never redirect an existing merchant's records.
+    ///
+    /// `None` only when no merchant row has this address at all.
+    pub async fn payment_owner(&self, address: &str, muxed_id: Option<i64>) -> Result<Option<PaymentOwner>> {
+        if let Some(id) = muxed_id {
+            let sessions: Vec<(Uuid, i32)> = sqlx::query_as(
+                "SELECT m.id, m.fee_bps
+                 FROM link_sessions ls
+                 JOIN merchants m ON m.id = ls.merchant_id
+                 WHERE m.stellar_base_address = $1 AND ls.muxed_id = $2
+                 ORDER BY ls.created_at ASC, ls.id ASC
+                 LIMIT 2",
+            )
+            .bind(address)
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?;
+            if sessions.len() > 1 {
+                tracing::warn!(muxed_id = id, "muxed id reserved by more than one merchant at this address; attributing to the earliest reservation");
+            }
+            if let Some(&(merchant_id, fee_bps)) = sessions.first() {
+                return Ok(Some(PaymentOwner { merchant: Merchant { id: merchant_id, fee_bps }, session_matched: true }));
+            }
+        }
+        let fallback: Option<(Uuid, i32)> = sqlx::query_as(
+            "SELECT id, fee_bps FROM merchants
+             WHERE stellar_base_address = $1
+             ORDER BY (status = 'suspended') ASC, created_at ASC, id ASC
+             LIMIT 1",
+        )
+        .bind(address)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(fallback.map(|(id, fee_bps)| PaymentOwner { merchant: Merchant { id, fee_bps }, session_matched: false }))
     }
 
     // The SEP-7/QR checkout path has no payer address to screen before the
@@ -578,13 +642,16 @@ impl Store {
     /// while a wedged merchant task stops moving it. The watchdog reads
     /// this (`heartbeat:<id>`) rather than the cursor, because the cursor
     /// only moves on payments and can't tell "quiet" from "stuck".
-    pub async fn record_heartbeat_for_merchant(&self, merchant_id: Uuid) -> Result<()> {
-        let key = format!("heartbeat:{merchant_id}");
+    /// watch-all runs one watcher per address, which polls on behalf of every
+    /// watched merchant there, so each of them gets the heartbeat.
+    pub async fn record_heartbeat_for_address(&self, address: &str) -> Result<()> {
         sqlx::query(
-            "INSERT INTO reconciler_state (key, value, updated_at) VALUES ($1, 'ok', NOW())
+            "INSERT INTO reconciler_state (key, value, updated_at)
+             SELECT 'heartbeat:' || id::text, 'ok', NOW() FROM merchants
+             WHERE stellar_base_address = $1 AND status IN ('pending', 'active')
              ON CONFLICT (key) DO UPDATE SET updated_at = NOW()",
         )
-        .bind(&key)
+        .bind(address)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -631,11 +698,13 @@ impl Store {
     /// Also mirrored by reconciler-watchdog.service.ts's active-merchant count.
     /// Filters out a NULL `stellar_base_address` (a merchant who hasn't
     /// finished onboarding yet) rather than letting it reach Horizon as an
-    /// empty-string account id.
+    /// empty-string account id. Oldest first, so `watch_targets` in main.rs
+    /// picks the same primary merchant for a shared address every refresh.
     pub async fn find_active_merchants(&self) -> Result<Vec<(Uuid, String)>> {
         let rows: Vec<(Uuid, String)> = sqlx::query_as(
             "SELECT id, stellar_base_address FROM merchants
-             WHERE status IN ('pending', 'active') AND stellar_base_address IS NOT NULL",
+             WHERE status IN ('pending', 'active') AND stellar_base_address IS NOT NULL
+             ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -1003,5 +1072,311 @@ mod db_tests {
             .execute(&store.pool)
             .await
             .unwrap();
+    }
+
+    // ---- Payment attribution when several merchants share one address ----
+
+    /// A fresh, valid G-address per test, so parallel tests never share one.
+    fn random_address() -> String {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+        stellar_strkey::ed25519::PublicKey(key).to_string().as_str().to_string()
+    }
+
+    async fn test_store() -> Store {
+        let url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL explicitly");
+        Store::connect(&url).await.unwrap()
+    }
+
+    /// Merchant at `address`, created `age_secs` ago (so "oldest" is explicit).
+    async fn merchant_at(store: &Store, address: &str, age_secs: i64, status: &str) -> Merchant {
+        let (id, fee_bps): (Uuid, i32) = sqlx::query_as(
+            "INSERT INTO merchants (email, password_hash, name, stellar_base_address, status, created_at)
+             VALUES ($1, 'x', 'Routing Test', $2, $3, NOW() - make_interval(secs => $4))
+             RETURNING id, fee_bps",
+        )
+        .bind(format!("routing-{}@example.com", Uuid::new_v4()))
+        .bind(address)
+        .bind(status)
+        .bind(age_secs as f64)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        Merchant { id, fee_bps }
+    }
+
+    /// A 5 XLM link for `merchant` with a session reserving `muxed_id`.
+    async fn session_for(store: &Store, merchant: &Merchant, muxed_id: i64) -> Uuid {
+        let (link_id,): (Uuid,) = sqlx::query_as(
+            "INSERT INTO links (merchant_id, amount_usdc, currency) VALUES ($1, 5, 'XLM') RETURNING id",
+        )
+        .bind(merchant.id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO link_sessions (link_id, merchant_id, muxed_id) VALUES ($1, $2, $3)")
+            .bind(link_id)
+            .bind(merchant.id)
+            .bind(muxed_id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        link_id
+    }
+
+    /// What poll_once does for one op: attribute, assess against the owner's
+    /// session, record. Returns the owner and the insert outcome.
+    async fn route_and_record(
+        store: &Store,
+        address: &str,
+        muxed_id: Option<i64>,
+        paging: &str,
+    ) -> (PaymentOwner, Option<RecordedPayment>) {
+        let owner = store.payment_owner(address, muxed_id).await.unwrap().expect("a merchant owns this address");
+        let link = match muxed_id {
+            Some(id) => store.link_expectation(owner.merchant.id, id).await.unwrap(),
+            None => None,
+        };
+        let raw = Decimal::from_str("5.0000000").unwrap();
+        let verdict = crate::verdict::assess(link.as_ref(), raw, "XLM", None);
+        let recorded = store
+            .record_payment_if_new(
+                &owner.merchant,
+                muxed_id,
+                address,
+                "GDIET4T37N35XU4FY52RMR4Z653WYFITEHGIJXN4VEQTDYR5JSURJDPL",
+                "XLM",
+                None,
+                "5.0000000",
+                Some(raw),
+                Decimal::ZERO,
+                None,
+                None,
+                paging,
+                "routing-tx",
+                &verdict,
+                "none",
+                None,
+                "XLM",
+                None,
+            )
+            .await
+            .unwrap();
+        (owner, recorded)
+    }
+
+    async fn cleanup(store: &Store, merchants: &[&Merchant]) {
+        for m in merchants {
+            for sql in [
+                "DELETE FROM payments WHERE merchant_id = $1",
+                "DELETE FROM link_sessions WHERE merchant_id = $1",
+                "DELETE FROM links WHERE merchant_id = $1",
+                "DELETE FROM reconciler_state WHERE key = 'heartbeat:' || $1::text",
+                "DELETE FROM merchants WHERE id = $1",
+            ] {
+                sqlx::query(sql).bind(m.id).execute(&store.pool).await.unwrap();
+            }
+        }
+    }
+
+    /// The session poll the checkout page runs (sessions.service.ts statusFor):
+    /// true once the session's own payment row exists.
+    async fn session_confirmed(store: &Store, link_id: Uuid, muxed_id: i64) -> bool {
+        let row: (Option<String>,) = sqlx::query_as(
+            "SELECT p.tx_hash FROM link_sessions ls
+             LEFT JOIN payments p ON p.merchant_id = ls.merchant_id AND p.muxed_id = ls.muxed_id
+               AND p.flag_reason IS DISTINCT FROM 'duplicate_session'
+             WHERE ls.link_id = $1 AND ls.muxed_id = $2",
+        )
+        .bind(link_id)
+        .bind(muxed_id)
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        row.0.is_some()
+    }
+
+    // Two merchants registered at one address; the session is the newer one's.
+    // The payment carrying that session's id must confirm that session, under
+    // that merchant, whatever merchant row the address resolves to first.
+    #[tokio::test]
+    #[ignore]
+    async fn shared_address_payment_is_attributed_to_its_session_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let older = merchant_at(&store, &address, 3600, "active").await;
+        let newer = merchant_at(&store, &address, 60, "active").await;
+        let link_id = session_for(&store, &newer, 9_001).await;
+
+        let paging = format!("routing-{}", Uuid::new_v4());
+        let (owner, recorded) = route_and_record(&store, &address, Some(9_001), &paging).await;
+        let recorded = recorded.expect("a new payment is recorded");
+        assert_eq!(owner.merchant.id, newer.id);
+        assert!(owner.session_matched);
+        assert_eq!(recorded.link_id, Some(link_id));
+
+        let row: (Uuid, String, Option<String>) =
+            sqlx::query_as("SELECT merchant_id, status, flag_reason FROM payments WHERE id = $1")
+                .bind(recorded.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (newer.id, "paid".to_string(), None));
+        assert!(session_confirmed(&store, link_id, 9_001).await, "the newer merchant's checkout session confirms");
+
+        cleanup(&store, &[&older, &newer]).await;
+    }
+
+    // Replaying the same Horizon op (a second watcher, a restart) stays a
+    // no-op: one row, still under the session's merchant.
+    #[tokio::test]
+    #[ignore]
+    async fn same_paging_token_twice_records_once_under_the_session_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let older = merchant_at(&store, &address, 3600, "active").await;
+        let newer = merchant_at(&store, &address, 60, "active").await;
+        session_for(&store, &newer, 9_002).await;
+
+        let paging = format!("routing-{}", Uuid::new_v4());
+        assert!(route_and_record(&store, &address, Some(9_002), &paging).await.1.is_some());
+        assert!(route_and_record(&store, &address, Some(9_002), &paging).await.1.is_none(), "replay is a no-op");
+
+        let rows: Vec<(Uuid,)> = sqlx::query_as("SELECT merchant_id FROM payments WHERE paging_token = $1")
+            .bind(&paging)
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, vec![(newer.id,)]);
+
+        cleanup(&store, &[&older, &newer]).await;
+    }
+
+    // A memo no session reserved at this address — including one reserved
+    // under a merchant at a *different* address — is held under the address's
+    // oldest merchant, never under the other address's merchant.
+    #[tokio::test]
+    #[ignore]
+    async fn unknown_memo_is_held_under_the_oldest_merchant_at_the_address() {
+        let store = test_store().await;
+        let address = random_address();
+        let elsewhere = merchant_at(&store, &random_address(), 7200, "active").await;
+        session_for(&store, &elsewhere, 9_003).await;
+        let older = merchant_at(&store, &address, 3600, "active").await;
+        let newer = merchant_at(&store, &address, 60, "active").await;
+
+        let paging = format!("routing-{}", Uuid::new_v4());
+        let (owner, recorded) = route_and_record(&store, &address, Some(9_003), &paging).await;
+        let recorded = recorded.expect("recorded, not dropped");
+        assert_eq!(owner.merchant.id, older.id);
+        assert!(!owner.session_matched);
+        assert_eq!(recorded.link_id, None);
+
+        let row: (Uuid, Option<i64>, String, Option<String>) =
+            sqlx::query_as("SELECT merchant_id, muxed_id, status, flag_reason FROM payments WHERE id = $1")
+                .bind(recorded.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (older.id, Some(9_003), "held".to_string(), Some("no_session".to_string())));
+
+        cleanup(&store, &[&elsewhere, &older, &newer]).await;
+    }
+
+    // No memo at all, at a shared address: held under the oldest merchant.
+    // A merchant registering the same address later doesn't change that.
+    #[tokio::test]
+    #[ignore]
+    async fn memo_less_payment_at_a_shared_address_is_held_under_the_oldest_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let newer = merchant_at(&store, &address, 60, "active").await;
+        let older = merchant_at(&store, &address, 3600, "pending").await;
+
+        let paging = format!("routing-{}", Uuid::new_v4());
+        let (owner, recorded) = route_and_record(&store, &address, None, &paging).await;
+        let recorded = recorded.expect("recorded, not dropped");
+        assert_eq!(owner.merchant.id, older.id);
+        assert!(!owner.session_matched);
+
+        let row: (Uuid, Option<i64>, String, Option<String>) =
+            sqlx::query_as("SELECT merchant_id, muxed_id, status, flag_reason FROM payments WHERE id = $1")
+                .bind(recorded.id)
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(row, (older.id, None, "held".to_string(), Some("no_session".to_string())));
+
+        cleanup(&store, &[&older, &newer]).await;
+    }
+
+    // A suspended merchant is skipped for unattributed payments while a
+    // non-suspended one shares the address; with none, the address still has
+    // an owner (the payment is real money and must be recorded somewhere).
+    #[tokio::test]
+    #[ignore]
+    async fn unattributed_payment_skips_a_suspended_oldest_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let suspended = merchant_at(&store, &address, 3600, "suspended").await;
+        let owner = store.payment_owner(&address, None).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, suspended.id, "the only row still owns the address");
+
+        let active = merchant_at(&store, &address, 60, "active").await;
+        let owner = store.payment_owner(&address, None).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, active.id);
+
+        assert!(store.payment_owner(&random_address(), None).await.unwrap().is_none(), "no merchant, no owner");
+
+        cleanup(&store, &[&suspended, &active]).await;
+    }
+
+    // Legacy data: the same id reserved by two merchants at one address (the
+    // backend now refuses this). The earliest reservation wins.
+    #[tokio::test]
+    #[ignore]
+    async fn doubly_reserved_muxed_id_goes_to_the_earliest_reservation() {
+        let store = test_store().await;
+        let address = random_address();
+        let first = merchant_at(&store, &address, 60, "active").await;
+        let second = merchant_at(&store, &address, 3600, "active").await;
+        session_for(&store, &first, 9_004).await;
+        session_for(&store, &second, 9_004).await;
+        sqlx::query("UPDATE link_sessions SET created_at = NOW() - interval '1 hour' WHERE merchant_id = $1")
+            .bind(first.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        let owner = store.payment_owner(&address, Some(9_004)).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, first.id);
+        assert!(owner.session_matched);
+
+        cleanup(&store, &[&first, &second]).await;
+    }
+
+    // watch-all's one watcher per address heartbeats every watched merchant
+    // there, so the backend watchdog doesn't see the others as stalled.
+    #[tokio::test]
+    #[ignore]
+    async fn address_heartbeat_covers_every_watched_merchant_there() {
+        let store = test_store().await;
+        let address = random_address();
+        let a = merchant_at(&store, &address, 3600, "active").await;
+        let b = merchant_at(&store, &address, 60, "pending").await;
+        let c = merchant_at(&store, &address, 30, "suspended").await;
+        store.record_heartbeat_for_address(&address).await.unwrap();
+
+        let keys: Vec<(String,)> = sqlx::query_as("SELECT key FROM reconciler_state WHERE key = ANY($1) ORDER BY key")
+            .bind(vec![format!("heartbeat:{}", a.id), format!("heartbeat:{}", b.id), format!("heartbeat:{}", c.id)])
+            .fetch_all(&store.pool)
+            .await
+            .unwrap();
+        let mut expected = vec![(format!("heartbeat:{}", a.id),), (format!("heartbeat:{}", b.id),)];
+        expected.sort();
+        assert_eq!(keys, expected);
+
+        cleanup(&store, &[&a, &b, &c]).await;
     }
 }

@@ -8,10 +8,10 @@ mod verdict;
 
 use anyhow::{bail, Context, Result};
 use horizon::{HorizonClient, PaymentOp};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use store::{Merchant, SeedOutcome, Store};
+use store::{SeedOutcome, Store};
 use uuid::Uuid;
 
 const HORIZON_TESTNET_DEFAULT: &str = "https://horizon-testnet.stellar.org";
@@ -295,7 +295,7 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
         .find_merchant_by_stellar_address(merchant_address)
         .await?
         .context("no merchant row for this stellar address — run seed-merchant first")?;
-    tracing::info!(merchant_id = %merchant.id, fee_bps = merchant.fee_bps, "resolved merchant");
+    tracing::info!(merchant_id = %merchant.id, "resolved merchant (payments are attributed per payment, by session)");
 
     let cursor_key = CursorKey::Legacy;
     let mut cursor = cursor_key.get(&store).await?;
@@ -319,7 +319,6 @@ async fn watch(merchant_address: &str, max_polls: u32, interval_secs: u64) -> Re
         let found = poll_once(
             &horizon,
             &store,
-            &merchant,
             merchant_address,
             &mut cursor,
             &cursor_key,
@@ -374,7 +373,10 @@ async fn watch_all(interval_secs: u64) -> Result<()> {
         }
     }
 
-    let mut tasks: HashMap<Uuid, tokio::task::JoinHandle<()>> = HashMap::new();
+    // One watcher per distinct address, not per merchant: merchants sharing
+    // an address would otherwise stream the same Horizon feed twice. Keyed by
+    // address, with the primary merchant whose cursor key the watcher uses.
+    let mut tasks: HashMap<String, (Uuid, tokio::task::JoinHandle<()>)> = HashMap::new();
 
     loop {
         record_tick();
@@ -389,37 +391,51 @@ async fn watch_all(interval_secs: u64) -> Result<()> {
                 continue;
             }
         };
-        let active_ids: HashSet<Uuid> = active.iter().map(|(id, _)| *id).collect();
+        let targets = watch_targets(&active);
 
         // A suspension takes effect within one refresh cycle, not a
         // redeploy — abort the task outright rather than waiting for it to
-        // notice on its own next poll.
-        tasks.retain(|id, handle| {
-            if active_ids.contains(id) {
+        // notice on its own next poll. A watcher whose address lost its
+        // primary merchant (suspended) is restarted under the next oldest.
+        tasks.retain(|address, (primary, handle)| {
+            if targets.get(address) == Some(primary) {
                 true
             } else {
                 handle.abort();
-                tracing::info!(merchant_id = %id, "merchant no longer active — stopped watching");
+                tracing::info!(merchant_id = %primary, "address no longer watched under this merchant — stopped watcher");
                 false
             }
         });
 
-        for (merchant_id, merchant_address) in &active {
-            if tasks.contains_key(merchant_id) {
+        for (merchant_address, merchant_id) in &targets {
+            if tasks.contains_key(merchant_address) {
                 continue;
             }
             let store = store.clone();
             let merchant_address = merchant_address.clone();
             let merchant_id = *merchant_id;
-            tracing::info!(merchant_id = %merchant_id, %merchant_address, "starting to watch merchant");
+            tracing::info!(merchant_id = %merchant_id, %merchant_address, "starting to watch address");
+            let address_key = merchant_address.clone();
             let handle = tokio::spawn(async move {
                 watch_merchant_supervised(store, merchant_id, merchant_address, interval_secs).await;
             });
-            tasks.insert(merchant_id, handle);
+            tasks.insert(address_key, (merchant_id, handle));
         }
 
         tokio::time::sleep(Duration::from_secs(MERCHANT_REFRESH_SECS)).await;
     }
+}
+
+// Distinct addresses to watch, each with its primary merchant: the first
+// (oldest, given find_active_merchants' ordering) merchant at that address.
+// The primary only names the cursor/skipped-op keys; which merchant a payment
+// belongs to is decided per payment, by Store::payment_owner.
+fn watch_targets(active: &[(Uuid, String)]) -> HashMap<String, Uuid> {
+    let mut targets: HashMap<String, Uuid> = HashMap::new();
+    for (merchant_id, address) in active {
+        targets.entry(address.clone()).or_insert(*merchant_id);
+    }
+    targets
 }
 
 // Per-merchant supervisor task — never returns under normal operation. Any
@@ -437,20 +453,6 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
     // point hammering a Horizon endpoint that just errored every
     // interval_secs seconds.
     let backoff = Duration::from_secs(interval_secs.max(1) * 5);
-
-    let merchant: Merchant = loop {
-        match store.find_merchant_by_stellar_address(&merchant_address).await {
-            Ok(Some(m)) => break m,
-            Ok(None) => {
-                tracing::error!(merchant_id = %merchant_id, "merchant disappeared before this task could start — stopping");
-                return;
-            }
-            Err(err) => {
-                tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to resolve merchant — retrying");
-                tokio::time::sleep(backoff).await;
-            }
-        }
-    };
 
     let mut cursor = loop {
         match cursor_key.get(&store).await {
@@ -504,11 +506,12 @@ async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_add
             continue;
         }
 
-        match poll_once(&horizon, &store, &merchant, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks, &mut in_flight).await {
+        match poll_once(&horizon, &store, &merchant_address, &mut cursor, &cursor_key, &mut pending_checks, &mut in_flight).await {
             Ok(_found) => {
-                // Liveness signal for the watchdog. Only on success: a
-                // merchant whose polls keep failing should look stale.
-                if let Err(err) = store.record_heartbeat_for_merchant(merchant_id).await {
+                // Liveness signal for the watchdog, for every merchant at this
+                // address. Only on success: a merchant whose polls keep failing
+                // should look stale.
+                if let Err(err) = store.record_heartbeat_for_address(&merchant_address).await {
                     tracing::warn!(merchant_id = %merchant_id, error = %err, "failed to record heartbeat");
                 }
                 failures.reset();
@@ -641,7 +644,6 @@ where
 async fn poll_once(
     horizon: &HorizonClient,
     store: &Store,
-    merchant: &Merchant,
     merchant_address: &str,
     cursor: &mut String,
     cursor_key: &CursorKey,
@@ -715,6 +717,17 @@ async fn poll_once(
                 }
             },
         };
+
+        // The payment's owner comes from its session, not from this watcher:
+        // several merchants can share one address (see Store::payment_owner).
+        let owner = store
+            .payment_owner(merchant_address, muxed_id)
+            .await?
+            .context("no merchant row for this stellar address")?;
+        let merchant = &owner.merchant;
+        if muxed_id.is_some() && !owner.session_matched {
+            tracing::warn!(paging_token = %op.paging_token, merchant_id = %merchant.id, "no checkout session reserved this muxed id at this address — recording as held (no_session)");
+        }
 
         let (asset_code, asset_issuer): (String, Option<String>) = match op.asset_type.as_deref() {
             Some("native") => ("XLM".to_string(), None),
@@ -1125,7 +1138,20 @@ mod now_cursor_tests {
 
 #[cfg(test)]
 mod refresh_cadence_tests {
-    use super::{LIVENESS_STALE_SECS, MERCHANT_REFRESH_SECS};
+    use super::{watch_targets, LIVENESS_STALE_SECS, MERCHANT_REFRESH_SECS};
+    use uuid::Uuid;
+
+    // Merchants sharing an address get one watcher, under the first (oldest)
+    // merchant listed; distinct addresses each get their own.
+    #[test]
+    fn one_watcher_per_address_under_the_oldest_merchant() {
+        let (a, b, c) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let active = vec![(a, "GSHARED".to_string()), (b, "GOTHER".to_string()), (c, "GSHARED".to_string())];
+        let targets = watch_targets(&active);
+        assert_eq!(targets.len(), 2);
+        assert_eq!(targets.get("GSHARED"), Some(&a));
+        assert_eq!(targets.get("GOTHER"), Some(&b));
+    }
 
     #[test]
     fn new_merchants_are_picked_up_fast_enough_for_konfirm_60() {
