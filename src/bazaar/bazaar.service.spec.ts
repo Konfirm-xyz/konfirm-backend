@@ -90,3 +90,24 @@ describe('BazaarService.submit', () => {
     ).rejects.toThrow(ConflictException);
   });
 });
+
+describe('rehost (legacy facilitator host → PUBLIC_API_URL)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { rehost, LEGACY_API_ORIGIN } = require('./bazaar.service');
+
+  it('swaps the legacy origin for PUBLIC_API_URL, keeping the path', () => {
+    expect(rehost(`${LEGACY_API_ORIGIN}/x402/verify`, 'https://api.example.com')).toBe('https://api.example.com/x402/verify');
+    expect(rehost(`${LEGACY_API_ORIGIN}/x402/settle`, 'https://api.example.com/')).toBe('https://api.example.com/x402/settle');
+  });
+
+  it('leaves the URL alone when PUBLIC_API_URL is unset, blank, not https, or has a path', () => {
+    for (const v of [undefined, '', '   ', 'http://api.example.com', 'https://api.example.com/sub', 'javascript:alert(1)']) {
+      expect(rehost(`${LEGACY_API_ORIGIN}/x402/verify`, v)).toBe(`${LEGACY_API_ORIGIN}/x402/verify`);
+    }
+  });
+
+  it('never rewrites third-party listings or look-alike hosts', () => {
+    expect(rehost('https://other.example/x402/verify', 'https://api.example.com')).toBe('https://other.example/x402/verify');
+    expect(rehost(`${LEGACY_API_ORIGIN}.evil.example/x402`, 'https://api.example.com')).toBe(`${LEGACY_API_ORIGIN}.evil.example/x402`);
+  });
+});

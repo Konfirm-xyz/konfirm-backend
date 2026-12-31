@@ -42,6 +42,18 @@ export function normalizeListingUrl(raw: string): string {
   return parsed.toString();
 }
 
+// Migration 016 seeded Konfirm's own facilitator listing with the original
+// deployment's host, which is gone. Applied migrations can't change, so the
+// manifest swaps that host for this deployment's PUBLIC_API_URL when set.
+// Other listings (third parties) are never rewritten.
+export const LEGACY_API_ORIGIN = 'https://api-production-cc675.up.railway.app';
+
+export function rehost(url: string, publicApiUrl: string | undefined = process.env.PUBLIC_API_URL): string {
+  const base = publicApiUrl?.trim().replace(/\/+$/, '');
+  if (!base || !/^https:\/\/[^/\s]+$/.test(base)) return url;
+  return url.startsWith(`${LEGACY_API_ORIGIN}/`) ? base + url.slice(LEGACY_API_ORIGIN.length) : url;
+}
+
 @Injectable()
 export class BazaarService {
   // The public submission endpoint — anyone can propose a listing, but it
@@ -133,8 +145,8 @@ export class BazaarService {
       .map((r) => ({
         name: r.name,
         description: r.description,
-        verifyUrl: r.url,
-        settleUrl: r.extra.settleUrl ?? null,
+        verifyUrl: rehost(r.url),
+        settleUrl: r.extra.settleUrl ? rehost(r.extra.settleUrl) : null,
         supportedKinds: r.extra.supportedKinds ?? [],
       }));
 

@@ -37,9 +37,15 @@ async function main() {
   process.stderr.write("adding USDC trustlines to both accounts ...\n");
   await Promise.all([addTrustline(recipient), addTrustline(payer)]);
 
+  // Point at the deployment under test: KONFIRM_FACILITATOR_URL, or
+  // PUBLIC_API_URL + /x402, else a local API.
+  const FACILITATOR_URL =
+    process.env.KONFIRM_FACILITATOR_URL ??
+    (process.env.PUBLIC_API_URL ? `${process.env.PUBLIC_API_URL.replace(/\/+$/, "")}/x402` : "http://localhost:3001/x402");
+
   await fs.writeFile(
     ".env",
-    `KONFIRM_FACILITATOR_URL=https://api-production-cc675.up.railway.app/x402
+    `KONFIRM_FACILITATOR_URL=${FACILITATOR_URL}
 STELLAR_RECIPIENT=${recipient.publicKey()}
 STELLAR_SECRET_KEY=${payer.secret()}
 `,
