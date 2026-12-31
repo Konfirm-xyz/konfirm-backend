@@ -592,6 +592,52 @@ impl Store {
         Ok(row.map(|(v,)| v).unwrap_or_else(|| "now".to_string()))
     }
 
+    /// watch-all's cursor for one address, polled on behalf of every merchant
+    /// registered there. Each of them keeps a `cursor:<id>` row (see
+    /// `set_cursor_for_address`); the lowest numeric one wins, so a rewind of
+    /// any of them (admin-reconciler.service.ts) is honoured on the next
+    /// watcher start and nothing behind any merchant's position is skipped.
+    /// With no numeric position yet, falls back to the primary's own row.
+    pub async fn get_cursor_for_address(&self, primary: Uuid, address: &str) -> Result<String> {
+        let lowest: Option<(String,)> = sqlx::query_as(
+            "SELECT value FROM reconciler_state
+             WHERE key IN (
+                 SELECT 'cursor:' || id::text FROM merchants
+                 WHERE stellar_base_address = $1 AND (status IN ('pending', 'active') OR id = $2)
+             )
+             AND value ~ '^[0-9]+$'
+             ORDER BY value::numeric ASC
+             LIMIT 1",
+        )
+        .bind(address)
+        .bind(primary)
+        .fetch_optional(&self.pool)
+        .await?;
+        match lowest {
+            Some((value,)) => Ok(value),
+            None => self.get_cursor_for_merchant(primary).await,
+        }
+    }
+
+    /// Writes the address's position to every watched merchant there (and the
+    /// primary), so their rows stay current for the admin view and a change of
+    /// primary carries the position over. Same "only after the commit"
+    /// discipline as `set_cursor`.
+    pub async fn set_cursor_for_address(&self, primary: Uuid, address: &str, cursor: &str) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO reconciler_state (key, value, updated_at)
+             SELECT 'cursor:' || id::text, $2, NOW() FROM merchants
+             WHERE stellar_base_address = $1 AND (status IN ('pending', 'active') OR id = $3)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = NOW()",
+        )
+        .bind(address)
+        .bind(cursor)
+        .bind(primary)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// The `watch-all` equivalent of `set_cursor` — same "only after the
     /// commit" discipline applies here, unchanged.
     pub async fn set_cursor_for_merchant(&self, merchant_id: Uuid, cursor: &str) -> Result<()> {
@@ -1354,6 +1400,42 @@ mod db_tests {
         assert!(owner.session_matched);
 
         cleanup(&store, &[&first, &second]).await;
+    }
+
+    // The address cursor: lowest numeric position among the merchants there
+    // (so a rewind of any of them counts), written back to all of them (so a
+    // change of primary carries it over).
+    #[tokio::test]
+    #[ignore]
+    async fn address_cursor_takes_the_lowest_position_and_syncs_every_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let primary = merchant_at(&store, &address, 3600, "active").await;
+        let secondary = merchant_at(&store, &address, 60, "pending").await;
+        let suspended = merchant_at(&store, &address, 30, "suspended").await;
+
+        assert_eq!(store.get_cursor_for_address(primary.id, &address).await.unwrap(), "now", "no position yet");
+
+        store.set_cursor_for_merchant(primary.id, "5000").await.unwrap();
+        store.set_cursor_for_merchant(secondary.id, "4000").await.unwrap(); // e.g. an admin rewind
+        store.set_cursor_for_merchant(suspended.id, "1000").await.unwrap(); // not watched: ignored
+        assert_eq!(store.get_cursor_for_address(primary.id, &address).await.unwrap(), "4000");
+
+        store.set_cursor_for_address(primary.id, &address, "6000").await.unwrap();
+        assert_eq!(store.get_cursor_for_merchant(primary.id).await.unwrap(), "6000");
+        assert_eq!(store.get_cursor_for_merchant(secondary.id).await.unwrap(), "6000");
+        assert_eq!(store.get_cursor_for_merchant(suspended.id).await.unwrap(), "1000");
+        // The secondary becoming primary resumes where the address was.
+        assert_eq!(store.get_cursor_for_address(secondary.id, &address).await.unwrap(), "6000");
+
+        for m in [&primary, &secondary, &suspended] {
+            sqlx::query("DELETE FROM reconciler_state WHERE key = 'cursor:' || $1::text")
+                .bind(m.id)
+                .execute(&store.pool)
+                .await
+                .unwrap();
+        }
+        cleanup(&store, &[&primary, &secondary, &suspended]).await;
     }
 
     // watch-all's one watcher per address heartbeats every watched merchant

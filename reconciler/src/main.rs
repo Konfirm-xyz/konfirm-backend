@@ -259,26 +259,26 @@ async fn main() -> Result<()> {
 // Which reconciler_state row a given watch session's cursor lives under.
 // `watch` (single-merchant, bounded) keeps using the original global
 // 'cursor' key unchanged — local single-merchant debugging is unaffected
-// either way. `watch-all` gives every merchant its own key, since two
-// merchants polling concurrently would otherwise stomp each other's
-// position under the one shared key.
+// either way. `watch-all` keys by address: each watched merchant keeps its own
+// `cursor:<id>` row, all kept in step by the one watcher for their address.
 enum CursorKey {
     Legacy,
-    Merchant(Uuid),
+    /// watch-all: one watcher per address; see Store::get_cursor_for_address.
+    Address { primary: Uuid, address: String },
 }
 
 impl CursorKey {
     async fn get(&self, store: &Store) -> Result<String> {
         match self {
             CursorKey::Legacy => store.get_cursor().await,
-            CursorKey::Merchant(id) => store.get_cursor_for_merchant(*id).await,
+            CursorKey::Address { primary, address } => store.get_cursor_for_address(*primary, address).await,
         }
     }
 
     async fn set(&self, store: &Store, cursor: &str) -> Result<()> {
         match self {
             CursorKey::Legacy => store.set_cursor(cursor).await,
-            CursorKey::Merchant(id) => store.set_cursor_for_merchant(*id, cursor).await,
+            CursorKey::Address { primary, address } => store.set_cursor_for_address(*primary, address, cursor).await,
         }
     }
 }
@@ -448,7 +448,7 @@ fn watch_targets(active: &[(Uuid, String)]) -> HashMap<String, Uuid> {
 // regression if carried into a shared multi-merchant process unchanged.
 async fn watch_merchant_supervised(store: Store, merchant_id: Uuid, merchant_address: String, interval_secs: u64) {
     let horizon = HorizonClient::new(&horizon_url());
-    let cursor_key = CursorKey::Merchant(merchant_id);
+    let cursor_key = CursorKey::Address { primary: merchant_id, address: merchant_address.clone() };
     // Backing off longer than the normal poll interval on failure — no
     // point hammering a Horizon endpoint that just errored every
     // interval_secs seconds.
