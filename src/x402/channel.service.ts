@@ -61,7 +61,7 @@ export class ChannelService {
     signature: Buffer;
   }): Promise<ClaimResult> {
     const { rows } = await pool.query(
-      `SELECT payer_pubkey, deposited, pending_amount, pending_nonce, status
+      `SELECT payer_address, payer_pubkey, deposited, pending_amount, pending_nonce, status
        FROM x402_channels WHERE onchain_channel_id = $1`,
       [params.onchainChannelId.toString()],
     );
@@ -69,6 +69,7 @@ export class ChannelService {
       return { accepted: false, reason: 'channel_not_found' };
     }
     const row = rows[0] as {
+      payer_address: string;
       payer_pubkey: string;
       deposited: string;
       pending_amount: string;
@@ -82,16 +83,6 @@ export class ChannelService {
     // on-chain checkpoint() call itself, driven by the keeper).
     if (row.status !== 'open') {
       return { accepted: false, reason: 'channel_not_open' };
-    }
-
-    // Re-screen compliance per claim (#370).  openChannel() checks once at
-    // channel-open time, but a payer can be blocked after a channel is open
-    // and claim()/checkpoint() would run forever against them without this.
-    // Every other payment path (checkout's isPayerAllowed, single-shot x402
-    // verify/settle) screens per-transaction; channels must match.
-    const { rows: blocked } = await pool.query('SELECT 1 FROM blocked_addresses WHERE stellar_address = $1', [row.payer_pubkey]);
-    if (blocked.length > 0 || !(await isAllowedOnChain(row.payer_pubkey))) {
-      return { accepted: false, reason: 'compliance_blocked' };
     }
 
     const pendingAmount = BigInt(row.pending_amount);
@@ -119,6 +110,23 @@ export class ChannelService {
     if (!valid) {
       this.logger.warn(`rejected claim with invalid signature for channel ${params.onchainChannelId}`);
       return { accepted: false, reason: 'invalid_signature' };
+    }
+
+    // Re-screen compliance per claim (#370).  openChannel() checks once at
+    // channel-open time, but a payer can be blocked after a channel is open
+    // and claim()/checkpoint() would run forever against them without this.
+    // Every other payment path (checkout's isPayerAllowed, single-shot x402
+    // verify/settle) screens per-transaction; channels must match.
+    //
+    // Screen payer_address (the G... account openChannel screened), never
+    // payer_pubkey: that column is the hex ed25519 claim-signing key, which
+    // never matches a blocked_addresses row and is not a valid address for
+    // is_allowed (an invalid address makes isAllowedOnChain fail open).
+    // Runs after the signature check, so only the channel's own payer can
+    // cause the on-chain read (an RPC simulation).
+    const { rows: blocked } = await pool.query('SELECT 1 FROM blocked_addresses WHERE stellar_address = $1', [row.payer_address]);
+    if (blocked.length > 0 || !(await isAllowedOnChain(row.payer_address))) {
+      return { accepted: false, reason: 'compliance_blocked' };
     }
 
     // WHERE pending_nonce < $3 makes this a real compare-and-swap, not a

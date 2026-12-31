@@ -39,9 +39,9 @@ const closeSchema = z.object({
 // Same no-AuthGuard reasoning as x402.controller.ts — called by parties
 // with no prior relationship to Konfirm. Sits at the same 20/60s tier as
 // /x402/verify+/settle for /open (a real Soroban submission), but /claim
-// gets the cheaper 60/60s no-RPC tier since it costs a Postgres round-trip
-// and a local signature check, not a network call — the first endpoint in
-// this codebase to actually need that third throttle tier.
+// gets the cheaper 60/60s tier: it costs a Postgres round-trip and a local
+// signature check; only a validly signed claim then pays for the per-claim
+// compliance re-screen (one read-only Soroban simulation).
 @ApiTags('x402')
 @Controller('x402/channel')
 export class ChannelController {
@@ -53,7 +53,7 @@ export class ChannelController {
     summary: 'Submit a payment channel claim',
     description:
       'Records a signed incremental payment claim against an open x402 payment channel. ' +
-      'Validates the ed25519 signature locally — no Soroban RPC needed. ' +
+      'Validates the ed25519 signature locally; a validly signed claim is then re-screened for compliance (one read-only Soroban simulation). ' +
       'Rate-limited to 60 req/min. Unauthenticated.',
   })
   @ApiBody(zodBody(claimSchema, 'Channel claim request'))

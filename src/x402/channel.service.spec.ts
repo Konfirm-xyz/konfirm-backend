@@ -14,7 +14,16 @@ import { pool } from '../db/pool';
 import { claimPayload } from '../common/channel-claim';
 import { concurrentCalls } from '../../test/helpers/concurrent';
 import { NETWORK_PASSPHRASE, CHANNEL_CONTRACT_ID } from '../common/stellar-network';
+import { isAllowedOnChain } from '../common/onchain-compliance';
 import { ChannelService } from './channel.service';
+
+// The on-chain compliance read is stubbed (allowed unless a test says
+// otherwise) so these specs never make an RPC call.
+jest.mock('../common/onchain-compliance', () => ({
+  ...jest.requireActual('../common/onchain-compliance'),
+  isAllowedOnChain: jest.fn().mockResolvedValue(true),
+}));
+const isAllowedOnChainMock = isAllowedOnChain as jest.MockedFunction<typeof isAllowedOnChain>;
 
 // Real Postgres (konfirm_test, see test/env.ts) and real Ed25519 signatures.
 // claim() makes no RPC call, so nothing here touches the network.
@@ -27,22 +36,105 @@ describe('ChannelService.claim() (Postgres)', () => {
     return publicKey.export({ format: 'der', type: 'spki' }).subarray(-32);
   }
 
-  async function seedChannel(payerPubkey: Buffer, deposited: bigint): Promise<bigint> {
+  async function seedChannel(payerPubkey: Buffer, deposited: bigint, payerAddress = Keypair.random().publicKey()): Promise<bigint> {
     // Random, and far above anything a real testnet channel id would reach.
     const onchainChannelId = 9_000_000_000_000n + BigInt(Math.floor(Math.random() * 1_000_000_000));
     await pool.query(
       `INSERT INTO x402_channels (onchain_channel_id, payer_address, payee_address, asset_contract, payer_pubkey, deposited)
-       VALUES ($1, 'GPAYER', 'GPAYEE', 'CASSET', $2, $3)`,
-      [onchainChannelId.toString(), payerPubkey.toString('hex'), deposited.toString()],
+       VALUES ($1, $4, 'GPAYEE', 'CASSET', $2, $3)`,
+      [onchainChannelId.toString(), payerPubkey.toString('hex'), deposited.toString(), payerAddress],
     );
     channelIds.push(onchainChannelId.toString());
     return onchainChannelId;
   }
 
+  const blockedForTest: string[] = [];
+
+  beforeEach(() => {
+    isAllowedOnChainMock.mockReset().mockResolvedValue(true);
+  });
+
   afterAll(async () => {
     if (channelIds.length > 0) {
       await pool.query('DELETE FROM x402_channels WHERE onchain_channel_id = ANY($1::bigint[])', [channelIds]);
     }
+    if (blockedForTest.length > 0) {
+      await pool.query('DELETE FROM blocked_addresses WHERE stellar_address = ANY($1::text[])', [blockedForTest]);
+    }
+  });
+
+  function signedClaim(privateKey: KeyObject, onchainChannelId: bigint, nonce: bigint, cumulativeAmount: bigint) {
+    return {
+      onchainChannelId,
+      nonce,
+      cumulativeAmount,
+      signature: sign(null, claimPayload(CHANNEL_CONTRACT_ID, onchainChannelId, nonce, cumulativeAmount), privateKey),
+    };
+  }
+
+  describe('compliance re-screen', () => {
+    it('refuses a claim from a payer whose G-address is blocked in Postgres', async () => {
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const payerAddress = Keypair.random().publicKey();
+      await pool.query('INSERT INTO blocked_addresses (stellar_address) VALUES ($1)', [payerAddress]);
+      blockedForTest.push(payerAddress);
+      const onchainChannelId = await seedChannel(rawPublicKey(publicKey), 1_000_000n, payerAddress);
+
+      await expect(channel.claim(signedClaim(privateKey, onchainChannelId, 1n, 100n))).resolves.toEqual({
+        accepted: false,
+        reason: 'compliance_blocked',
+      });
+      const { rows } = await pool.query('SELECT pending_nonce::text FROM x402_channels WHERE onchain_channel_id = $1', [
+        onchainChannelId.toString(),
+      ]);
+      expect(rows[0].pending_nonce).toBe('0');
+    });
+
+    it('refuses a claim when the on-chain list disallows the payer G-address', async () => {
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const payerAddress = Keypair.random().publicKey();
+      isAllowedOnChainMock.mockImplementation(async (address) => address !== payerAddress);
+      const onchainChannelId = await seedChannel(rawPublicKey(publicKey), 1_000_000n, payerAddress);
+
+      await expect(channel.claim(signedClaim(privateKey, onchainChannelId, 1n, 100n))).resolves.toEqual({
+        accepted: false,
+        reason: 'compliance_blocked',
+      });
+      expect(isAllowedOnChainMock).toHaveBeenCalledWith(payerAddress);
+    });
+
+    it('rejects a forged claim before any compliance read (no RPC for junk claims)', async () => {
+      const { publicKey } = generateKeyPairSync('ed25519');
+      const { privateKey: otherKey } = generateKeyPairSync('ed25519');
+      const onchainChannelId = await seedChannel(rawPublicKey(publicKey), 1_000_000n);
+      await expect(channel.claim(signedClaim(otherKey, onchainChannelId, 1n, 100n))).resolves.toEqual({
+        accepted: false,
+        reason: 'invalid_signature',
+      });
+      expect(isAllowedOnChainMock).not.toHaveBeenCalled();
+    });
+
+    it('accepts a claim from an allowed payer and screens the G-address, never the hex key', async () => {
+      const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+      const pubkey = rawPublicKey(publicKey);
+      const payerAddress = Keypair.random().publicKey();
+      // A blocked_addresses row equal to the hex key must not be what decides.
+      await pool.query('INSERT INTO blocked_addresses (stellar_address) VALUES ($1)', [pubkey.toString('hex')]);
+      blockedForTest.push(pubkey.toString('hex'));
+      const onchainChannelId = await seedChannel(pubkey, 1_000_000n, payerAddress);
+      const querySpy = jest.spyOn(pool, 'query');
+      try {
+        await expect(channel.claim(signedClaim(privateKey, onchainChannelId, 1n, 100n))).resolves.toEqual({
+          accepted: true,
+        });
+        const screenCalls = querySpy.mock.calls.filter(([sql]) => String(sql).includes('blocked_addresses'));
+        expect(screenCalls).toHaveLength(1);
+        expect(screenCalls[0][1]).toEqual([payerAddress]);
+      } finally {
+        querySpy.mockRestore();
+      }
+      expect(isAllowedOnChainMock.mock.calls).toEqual([[payerAddress]]);
+    });
   });
 
   it('keeps the highest claim when many valid claims race', async () => {
