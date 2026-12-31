@@ -1,18 +1,90 @@
 # konfirm-backend
 
-The API and settlement-watching service behind **Konfirm**, a non-custodial payment processor built on Stellar. This repo is a pure JSON API: the NestJS app, the Postgres schema, and a Rust reconciler that watches the chain and turns confirmed transactions into records — nothing here ever holds a merchant's or payer's private key, and nothing here serves a page.
+**Konfirm** turns a price into a Stellar payment link. The customer pays from a Stellar wallet straight to the merchant's own address, and Konfirm says "paid" only after an independent Rust reconciler has found the payment on Horizon. For freelancers, online sellers and small businesses that want to accept XLM, USDC or EURC without a processor holding their money. **Testnet beta, 0% fee for new merchants.**
 
-Sibling repos: [konfirm-contracts](https://github.com/konfirm-HQ/konfirm-contracts) (Soroban contracts — `compliance` and `payment` are both wired into this API's runtime path today; `treasury` and `channel` are deployed but not part of the checkout flow, see [Payment attestation](#payment-attestation) below) and [konfirm-frontend](https://github.com/konfirm-HQ/konfirm-frontend) (the Next.js app that calls this API — the only place the frontend lives; it proxies to whatever `BACKEND_URL` points at rather than being served from here).
+This repo is the JSON API (NestJS), the Postgres schema and the reconciler. Payment links never give Konfirm a customer's or merchant's private key.
+
+- **Live app:** https://konfirm-web-beta-production.up.railway.app
+- **Live API health:** https://konfirm-api-beta-production.up.railway.app/health
+- **x402 discovery manifest:** https://konfirm-api-beta-production.up.railway.app/bazaar/manifest
+- **Code:** this repo · [konfirm-frontend](https://github.com/Konfirm-xyz/konfirm-frontend) (web app) · [konfirm-contracts](https://github.com/Konfirm-xyz/konfirm-contracts) (Soroban contracts; `compliance` and `payment` are called by this API, `treasury` and `channel` are not part of checkout). Use each repo's default `launch/*` branch; `main` is older.
+
+## Verify on testnet
+
+| What | Evidence |
+|---|---|
+| A 1.25 XLM link payment made through the live web app (2026-12-31 UTC, ledger 6544654; checkout confirmed about 12 s after submit) | [`eb036f89…`](https://horizon-testnet.stellar.org/transactions/eb036f893f10d413b1970570e5dc835a0aa33a587e87f0927cbfef2f0a4d1460) |
+| 1.25 XLM link payments from end-to-end runs (local stack against testnet, 2026-12-29 UTC) | [`22f7a8c8…`](https://horizon-testnet.stellar.org/transactions/22f7a8c87197236f81ca66de8d270b72df4cc35e347195b674787b5de795c434), [`c02883dd…`](https://horizon-testnet.stellar.org/transactions/c02883dd17a0e48a9532e3ca82a8233cbfce06b64ea1c0684a54e6a3b026320c) |
+| `payment` contract `CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC` | [Explorer](https://stellar.expert/explorer/testnet/contract/CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC). Attestations written by the backend are readable with `get_payment` ([command](https://github.com/Konfirm-xyz/konfirm-contracts#verify-on-testnet)) |
+| `compliance` contract `CCQ4KURLTOKFCM3H4AGN4LGMLJIFZL2I3RDAUGSGSD77PFINK73NSLFP` | [Explorer](https://stellar.expert/explorer/testnet/contract/CCQ4KURLTOKFCM3H4AGN4LGMLJIFZL2I3RDAUGSGSD77PFINK73NSLFP) |
+| All four contracts | [konfirm-contracts](https://github.com/Konfirm-xyz/konfirm-contracts#verify-on-testnet) |
+
+## Run it locally
+
+Needs Node.js 22+, PostgreSQL 15+ and stable Rust. No Stellar CLI and no funded key is needed to create links and confirm payments.
+
+```bash
+npm ci
+createdb konfirm_dev          # or: docker compose up -d  (see Database below)
+```
+
+Create `.env` with the lines below. Do not copy `.env.example` as it is: its empty `HORIZON_URL=` makes startup fail with `Invalid URL`.
+
+```bash
+NODE_ENV=development
+DATABASE_URL=postgres://YOUR_USER@localhost:5432/konfirm_dev
+APP_URL=http://localhost:3000
+PORT=4001                     # the frontend's default BACKEND_URL
+# any throwaway testnet secret key; print one with:
+# node -e "console.log(require('@stellar/stellar-sdk').Keypair.random().secret())"
+FACILITATOR_SECRET_KEY=
+# the current testnet deployment (the built-in defaults are superseded instances)
+COMPLIANCE_CONTRACT_ID=CCQ4KURLTOKFCM3H4AGN4LGMLJIFZL2I3RDAUGSGSD77PFINK73NSLFP
+PAYMENT_CONTRACT_ID=CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC
+TREASURY_CONTRACT_ID=CCWZXMQD7VDZGAHMMI2MGH4FK2VT6Q2LKBFYPGPEWNVSIOEEFVJYW3SJ
+CHANNEL_CONTRACT_ID=CCXCONRNVOVFBWFK6CVCGWZ2WNRFTUU4EFDET5TOQGHWYLPQZGI57PBO
+```
+
+Then run the API and the reconciler in two terminals:
+
+```bash
+export DATABASE_URL=postgres://YOUR_USER@localhost:5432/konfirm_dev
+npm run migrate:up            # needs DATABASE_URL exported (it does not read .env)
+npm start                     # http://localhost:4001/health
+```
+
+```bash
+cd reconciler
+DATABASE_URL=postgres://YOUR_USER@localhost:5432/konfirm_dev \
+COMPLIANCE_CONTRACT_ID=CCQ4KURLTOKFCM3H4AGN4LGMLJIFZL2I3RDAUGSGSD77PFINK73NSLFP \
+  cargo run -- watch-all      # watches every active merchant
+```
+
+The reconciler does not read `.env`. Always pass `DATABASE_URL` explicitly. Then start [konfirm-frontend](https://github.com/Konfirm-xyz/konfirm-frontend#run-it-locally).
+
+On-chain attestation (`record_payment`) only succeeds with the deployed contract's own admin key, so locally it fails and is retried. Payments are still confirmed.
+
+## Honest status
+
+- **Testnet only.** Mainnet has never been run.
+- **No email** in the beta (no mail provider configured), so verification and password-reset messages are not delivered.
+- **Not tested on real devices:** iPhone Safari and switching to a real wallet app and back.
+- **The test suite is not green on this branch.** `npm run test:fast` on 2026-12-31: 854 of 866 tests pass and 98 of 122 suites pass; 12 tests fail; of the 24 failing suites, 15 do not compile because the specs lag changed signatures. CI runs on `main` and pull requests, not on pushes to `launch/*`.
+- **x402 payment channels:** a confirmation-poll timeout on channel open is still treated as a failure, which can leave the database behind the chain. Payment links do not use channels.
+- **The treasury contract is custodial:** funds in it move only with 2-of-3 signers. Payment-link funds go directly to the merchant and never pass through it.
+- See [Known limitations](#known-limitations).
+
+**Architecture:** [How it works](#how-it-works) below, [target architecture](docs/architecture/target-architecture.md) (a design, not all built) and the [runbook](docs/RUNBOOK.md).
 
 ## How it works
 
 Konfirm has no "invoice" or "charge" object with a pending lifecycle. A merchant creates a **Link** (amount, currency, description). A payer hits that link, and the checkout page reserves a random session ID, builds a Stellar transaction, and gets it signed by the payer's own wallet — Konfirm never touches a signing key at any point, merchant or payer. A **Payment** row only ever gets written after the reconciler independently observes that transaction confirmed on Horizon; nothing is "pending" in the database because nothing is recorded until it's real.
 
 Two ways to pay a link:
-- **Freighter** (browser extension) — the API pre-builds the transaction and Freighter signs it.
+- **Varial** (formerly Freighter; browser extension) — the API pre-builds the transaction and the extension signs it. Code and the rest of this README still say Freighter.
 - **SEP-7 QR code / mobile wallet** — a `web+stellar:pay` URI, since a Stellar transaction needs a fixed source account and sequence number that can't be known before a wallet is chosen; any SEP-7-compatible wallet (Lobstr, Vibrant, Beans, xBull) builds its own transaction from the request.
 
-Cashing out to a bank account is a real SEP-10 (auth) + SEP-24 (interactive withdrawal) integration against Stellar's own reference anchor (`testanchor.stellar.org`) — see [Fiat off-ramp](#fiat-off-ramp) below.
+Cashing out to a bank account is a real SEP-10 (auth) + SEP-24 (interactive withdrawal) integration against Stellar's own reference anchor (`testanchor.stellar.org`).
 
 ## Tech stack
 
@@ -22,13 +94,10 @@ Cashing out to a bank account is a real SEP-10 (auth) + SEP-24 (interactive with
 - **`@stellar/stellar-sdk`** for building/reading transactions server-side
 - **Rust reconciler** (`reconciler/`), a separate binary using `sqlx` against the same Postgres database
 
-## Prerequisites
+## Tool notes
 
-- Node.js 22+
-- PostgreSQL 15+, running locally — or Docker, see [Containerized Postgres](#containerized-postgres) below
-- Rust (stable) — only needed to run the reconciler
-- The [`stellar` CLI](https://developers.stellar.org/docs/tools/cli/install-cli), on `PATH`, with a `deployer` identity configured (`stellar keys add deployer --secret-key ...`) — needed by the reconciler's on-chain compliance check (`compliance.rs`, still CLI-shelled) and, locally only, as a convenience fallback if `STELLAR_DEPLOYER_SECRET_KEY` is unset (`x402.service.ts` resolves the facilitator's signing key via `stellar keys secret deployer` in that case). The API's own compliance checks (`payments.service.ts`, `x402.service.ts`) call the compliance contract directly over Soroban RPC — no CLI involved — see [Compliance](#compliance) below.
-- [Freighter](https://www.freighter.app/) browser extension, set to Testnet, for exercising checkout yourself
+- The [`stellar` CLI](https://developers.stellar.org/docs/tools/cli/install-cli) with a `deployer` identity is only a local fallback for signing when `FACILITATOR_SECRET_KEY` and `STELLAR_DEPLOYER_SECRET_KEY` are unset. Compliance checks call the contract over Soroban RPC, with no CLI.
+- The [Varial](https://www.freighter.app/) extension (formerly Freighter), set to Testnet, for exercising desktop checkout.
 
 ## Repository settings
 
@@ -40,49 +109,18 @@ does not delete merged branches. An org admin must install the app or run the
 `gh api -X PATCH` command documented at the top of that file, then verify with
 `gh api repos/Konfirm-xyz/konfirm-backend --jq '{has_wiki, delete_branch_on_merge}'`.
 
-## Setup
+## Database
+
+Native PostgreSQL: `createdb konfirm_dev` (and `createdb konfirm_test` for tests).
+
+Docker alternative: `docker compose up -d` starts `postgres:15-alpine` on `localhost:5432` with user and password `konfirm`, and creates `konfirm_dev` and `konfirm_test`:
 
 ```bash
-npm install
+DATABASE_URL=postgres://konfirm:konfirm@localhost:5432/konfirm_dev
+TEST_DATABASE_URL=postgres://konfirm:konfirm@localhost:5432/konfirm_test
 ```
 
-### Database Setup
-
-#### Option A: Docker Compose (Recommended)
-
-Start a containerized PostgreSQL 15 instance with persistent volume storage:
-
-```bash
-docker compose up -d
-```
-
-This brings up PostgreSQL on port `5432` with user `postgres`, password `postgres`, and initializes both `konfirm_dev` and `konfirm_test` databases.
-
-Point your environment variables in `.env`:
-```bash
-DATABASE_URL=postgres://postgres:postgres@localhost:5432/konfirm_dev
-TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/konfirm_test
-```
-
-Run pending database migrations:
-```bash
-npm run migrate:up
-```
-
-To stop the container:
-```bash
-docker compose down
-```
-
-#### Option B: Native PostgreSQL
-
-If running PostgreSQL natively without Docker, ensure PostgreSQL 15+ is active and create the databases:
-
-```bash
-createdb konfirm_dev
-createdb konfirm_test
-DATABASE_URL=postgres:///konfirm_dev npm run migrate:up
-```
+Stop it with `docker compose down` (add `-v` to drop the data volume).
 
 ### Application Configuration
 
@@ -110,53 +148,16 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
 | `NODE_ENV` | **Security-relevant** | Only `development` or `test` enable dev conveniences (default session secrets, deployer-key facilitator fallback, Swagger UI, non-`secure` cookies, localhost webhooks). Unset or any other value (`staging`, `preview`, typos) is treated as production: the server refuses to boot without real, distinct `JWT_SECRET`/`ADMIN_JWT_SECRET`. The Docker image sets `production`. `production` also selects JSON log lines |
 | `PLATFORM_FEE_ADDRESS` | Recommended | A dedicated Stellar account (see `scripts/setup-fee-collection-account.mjs`) that receives Konfirm's checkout fee as a second payment operation in the same transaction as the merchant's. Unset means checkout skips fee collection entirely rather than failing — see [Fees](#fees) below. |
 
-Create the database and apply migrations:
-
-```bash
-createdb konfirm_dev
-npm run migrate:up
-```
-
-### Containerized Postgres
-
-Instead of installing Postgres natively, bring one up with Docker:
-
-```bash
-docker compose up -d
-```
-
-That starts `postgres:15-alpine` on `localhost:5432` with a persistent volume, a healthcheck, and an init script (`scripts/init-db.sql`) that creates both `konfirm_dev` and `konfirm_test`. Point `.env` at it and migrate:
-
-```bash
-DATABASE_URL=postgres://konfirm:konfirm@localhost:5432/konfirm_dev
-npm run migrate:up
-```
-
-The test database is reachable at `postgres://konfirm:konfirm@localhost:5432/konfirm_test`. Stop the container with `docker compose down` (add `-v` to also drop the data volume).
-
-Run the API:
-
-```bash
-npm start
-```
-
-Run the reconciler (separate process, watches a specific merchant address):
-
-```bash
-cd reconciler
-DATABASE_URL=postgres://you@localhost:5432/konfirm_dev \
-  cargo run -- watch <merchant_stellar_address> <max_polls> <interval_secs>
-```
-
 ## Reconciler CLI
 
 | Command | Usage | Purpose |
 |---|---|---|
+| `watch-all` | `watch-all [interval_secs=3]` | Watch every active merchant in one process. This is what the Docker image runs |
 | `seed-merchant` | `seed-merchant <stellar_address> <email> [name] [--force]` | Create a merchant row directly (bypasses signup — useful for scripted setup). Exits with an error if a merchant with that email already exists. `--force` overwrites that merchant's payout address (logged at `warn` with the old and new address). Refuses to run when `NODE_ENV` or `RECONCILER_ENV` is `production` unless `--force` is passed. |
 | `watch` | `watch <merchant_address> [max_polls=20] [interval_secs=3]` | Poll Horizon for new payments to this address and record confirmed ones |
 | `set-cursor` | `set-cursor <value\|'now'>` | Manually reset the Horizon paging cursor — a deliberate recovery/replay escape hatch, not a routine command |
 
-`watch` keeps polling continuously — it only stops on hitting `max_polls` (default 20; the production Docker image defaults this to a very large number via `RECONCILER_MAX_POLLS`, see [Deployment](#deployment)) or a real error. It used to exit after its very first match (a "demo" convenience from early in this project's life); that behavior was removed once this was actually being deployed, since restarting the whole process — reconnecting to Postgres, re-resolving the merchant — after every single payment was real overhead a production reconciler shouldn't pay. For a long-running local session, still wrap it in a restart loop (`while true; do cargo run -- watch ...; done`) as a safety net against an unhandled error, same as production relies on the hosting platform's own restart-on-exit policy for the same reason.
+`watch` watches one merchant and stops on hitting `max_polls` (default 20) or a real error. It used to exit after its very first match (a "demo" convenience from early in this project's life); that behavior was removed once this was actually being deployed, since restarting the whole process — reconnecting to Postgres, re-resolving the merchant — after every single payment was real overhead a production reconciler shouldn't pay. For a long-running local session, still wrap it in a restart loop (`while true; do cargo run -- watch ...; done`) as a safety net against an unhandled error, same as production relies on the hosting platform's own restart-on-exit policy for the same reason.
 
 ## API reference
 
@@ -426,7 +427,7 @@ won't allow for `CREATE INDEX CONCURRENTLY`. A migration whose first line is `--
 outside a transaction instead — use that (one statement per file) for any index added to a large,
 actively-written table such as `payments`. See [docs/RUNBOOK.md](docs/RUNBOOK.md#adding-an-index-to-a-large-live-table).
 
-**In production, `migrate:up` runs automatically** via `railway.json`'s `deploy.preDeployCommand` — a
+**In production, `migrate:up` runs as the Railway service's pre-deploy command** (see [Deployment](#deployment); it was originally set in `railway.json`) — a
 real gap until this was added: two migrations (`014_referrals`, `015_referral_promos`) had landed in
 the codebase and their code had already been deployed and running, but nobody had a step that actually
 ran them against production Postgres, so every referral-reward cron tick failed with `relation
@@ -569,7 +570,7 @@ A payment is not held for a missing fee. A QR or mobile-wallet payer pays the li
 
 ## Payment attestation
 
-The deployed-but-previously-unused `payment` contract (`CCYRA6JT2L4NS5FG4B5TP52JPCGCPYSP7M6LUDUY2QA37V5UBXWJBRHV`) is
+The deployed-but-previously-unused `payment` contract (`CAA7HGJFHABOFUT5ECIEFOGCEPVRT4URUZ37EPLUCRGV3V3GIOB35EIC`) is
 now wired into checkout as a pure attestation layer — matching its own doc comment: "an attestation
 layer, not an escrow." It never moves funds and never gates a payment; `record_payment` is called
 *after* the reconciler has already recorded a payment as `paid`, writing an on-chain mirror of
@@ -620,7 +621,7 @@ one, not a generic template.
 - **Mainnet has never been run.** `STELLAR_NETWORK=mainnet` boots only when every required identifier is set explicitly and each one is a valid Stellar strkey; otherwise boot fails and names what is missing or invalid. Testnet defaults are never used on mainnet. The required list is in [docs/specs/06-mainnet.md](docs/specs/06-mainnet.md) and `src/common/stellar-network.ts`. Setting the variables makes the process start, which is not the same as the system working. Mainnet also needs a funded production USDC issuer, secrets in a real secrets manager, and HTTPS in front of the session cookie. Hot-key separation is in [docs/KEYS.md](docs/KEYS.md).
 - **XLM, USDC, and EURC.** All three resolve through `resolveAsset()` and get real fee/net USD math via the reconciler's live order-book conversion (see `reconciler/src/horizon.rs`'s `xlm_usdc_rate`/`eurc_usdc_rate`) — no other currency is wired up.
 - **SEP-7/QR compliance screening is after-the-fact, not preventive** — by the time the reconciler can check it, the payment has already landed on-chain. See [Compliance](#compliance) for the full design; this is an architectural ceiling of the SEP-7 flow itself, not something a code change on Konfirm's side can move earlier.
-- **`watch-all` runs every active merchant in one process**, so a crash or restart pauses all of them together. The shipped `reconciler/Dockerfile` still runs single-merchant `watch` for `MERCHANT_STELLAR_ADDRESS` until the Dockerfile entrypoint is switched (#487).
+- **`watch-all` runs every active merchant in one process**, so a crash or restart pauses all of them together.
 - Fails open, loudly, if the compliance contract is unreachable (logged, never silent) — a deliberate choice, not an oversight.
 - **The compliance blocklist and reconciler rewind guard don't reach the SEP-7/QR checkout path or process-level coordination respectively** — see the [Admin](#admin) section above for exactly what each does and doesn't cover.
 - **Withdrawal-attempt tracking is visibility only** — Konfirm has no authority over the anchor's own transaction state, so there's no admin "resolve this" action, only a record of what the anchor last reported.
@@ -628,14 +629,13 @@ one, not a generic template.
 
 ## Deployment
 
-Three services on [Railway](https://railway.com), one project, sharing a managed Postgres add-on over
-private networking:
+The live beta runs on [Railway](https://railway.com): one project with a managed Postgres and private networking, plus the web app. The repo also ships a backup cron, which the beta does not run.
 
 | Service | Root / Dockerfile | Public? | Purpose |
 |---|---|---|---|
-| `api` | `/Dockerfile` | Yes | The NestJS app — `railway.json` at repo root |
-| `reconciler` | `reconciler/Dockerfile` | No | Watches Horizon, writes confirmed payments — `reconciler/railway.json`, restart-always |
-| backup cron | `db/scripts/Dockerfile` | No | Runs `db/scripts/backup.sh` on a schedule against the private `DATABASE_URL` — `db/scripts/railway.json` sets `dockerfilePath: db/scripts/Dockerfile`, so it no longer needs to share the root-level `railway.json` with the `api` service |
+| `api` | `/Dockerfile` | Yes | The NestJS app |
+| `reconciler` | `reconciler/Dockerfile` | No | `watch-all`: watches Horizon, writes confirmed payments; restart-always |
+| backup cron (not running in the beta) | `db/scripts/Dockerfile` | No | Runs `db/scripts/backup.sh` on a schedule against the private `DATABASE_URL` — `db/scripts/railway.json` sets `dockerfilePath: db/scripts/Dockerfile`, so it no longer needs to share the root-level `railway.json` with the `api` service |
 
 Neither `Dockerfile` builds the `stellar` CLI from source anymore. The root `Dockerfile` (the `api`
 service) never did; `reconciler/Dockerfile` used to (`cargo install --locked stellar-cli`, for
@@ -653,29 +653,9 @@ matters for transaction *signing* (the reconciler and `x402.service.ts`'s local-
 fallback), both of which fall back to `STELLAR_DEPLOYER_SECRET_KEY` when unset — just no longer for the
 compliance check itself, which only ever simulates and never signs.
 
-The reconciler's `watch` used to exit after finding a single payment (a "demo" convenience) — that was
-removed once this was actually being deployed, since restarting the whole process after every payment
-was real, avoidable overhead. It now polls continuously until `RECONCILER_MAX_POLLS` (defaults to a
-very large number in the container) or a real error, at which point the platform's restart-on-exit
-policy relaunches it — same safety net `while true; do cargo run -- watch ...; done` provides locally.
+**Railway no longer applies `railway.json`.** Set these on the service itself: pre-deploy command `npm run migrate:up`, health check path `/health`, restart policy, and `NODE_OPTIONS=--max-old-space-size=640` on a 1 GB API container.
 
 See `.env.example` for the complete list of environment variables to set on each service.
-
-### What only a human can do here
-
-I don't have credentials for any of this — these steps need to be done directly, not asked for:
-
-- Create the Railway project, the three services above, and the Postgres add-on; paste in the env vars
-  from `.env.example`; provide the real `STELLAR_DEPLOYER_SECRET_KEY` (export it from wherever the
-  local `deployer` identity's secret already lives: `stellar keys secret deployer`); trigger the first
-  deploy.
-- Create an S3 bucket (or an S3-compatible equivalent) and scoped IAM credentials for it; add them as
-  env vars on the backup cron service.
-- Point `konfirm-frontend`'s Vercel deployment's `BACKEND_URL` at this API's public URL once it exists.
-- After the first deploy, over real HTTPS: confirm login actually works end to end. Both session
-  cookies now set `secure` automatically from `NODE_ENV` (see `auth.controller.ts` /
-  `admin-auth.controller.ts`) rather than needing a manual code edit, but that's still worth verifying
-  against the real deployed URL rather than assumed.
 
 ## License
 
