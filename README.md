@@ -98,8 +98,9 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64'))"
 | `JWT_SECRET` | Yes in production | Must be set, at least 32 characters, and different from `ADMIN_JWT_SECRET`. Outside production, an unset value falls back to a dev default with a warning. In production the process refuses to start rather than sign sessions with a guessable key (`src/common/secrets.ts`) |
 | `ADMIN_JWT_SECRET` | Yes in production | Same rules as `JWT_SECRET`, and must differ from it |
 | `APP_URL` | Yes in production | Public frontend origin, used to build password-reset links |
-| `MAIL_WEBHOOK_URL` | Yes in production | Relay that receives `{ to, subject, text }` as JSON for transactional email. Without it, production logs `NOT SENT` and no reset email goes out (`src/mail/mailer.ts`) |
+| `MAIL_WEBHOOK_URL` | Yes in production | Email provider or relay that receives `{ from, to, subject, text }` as JSON (Resend: `https://api.resend.com/emails`). Without it, production logs `NOT SENT` and no reset email goes out (`src/mail/mailer.ts`) |
 | `MAIL_WEBHOOK_TOKEN` | No | Sent as a Bearer token to `MAIL_WEBHOOK_URL` when set |
+| `MAIL_FROM` | Yes in production with `MAIL_WEBHOOK_URL` | Sender, as `addr@domain` or `Name <addr@domain>`, sent as `from`. The API refuses to boot if it is missing or malformed |
 | `MAIL_LOG_FALLBACK` | No | Without `MAIL_WEBHOOK_URL`, mail bodies (including reset links) are printed to the log only when `NODE_ENV=development` exactly, or when this is set to exactly `true`. Any other environment (unset, staging, preview) drops the mail and logs only its subject. Never set it anywhere others can read the logs. Ignored in production |
 | `TRUST_PROXY_HOPS` | No | Reverse-proxy hops in front of the API. Defaults to `1` in production (Railway's edge). Rate limits key on the client address, so this must match the real chain. Too high lets clients forge `X-Forwarded-For` |
 | `ENABLE_TESTNET_FAUCET` | No | Set to exactly `true` to open the `/deposits` testnet faucet. Off by default, so production answers those routes with 404 |

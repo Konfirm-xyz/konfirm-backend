@@ -2,9 +2,12 @@
 // text to this address". The concrete transport is picked from the environment
 // so no vendor SDK is pinned in here.
 //
-// MAIL_WEBHOOK_URL: POSTs { to, subject, text } as JSON, with a Bearer token
-// from MAIL_WEBHOOK_TOKEN when set. A small relay in front of any email
-// provider (Postmark, Resend, SES) can implement this in a few lines.
+// MAIL_WEBHOOK_URL: POSTs { from, to, subject, text } as JSON, with a Bearer
+// token from MAIL_WEBHOOK_TOKEN when set. That is Resend's send-email API as
+// is (https://api.resend.com/emails); other providers need a small relay.
+// MAIL_FROM is the sender, required in production once a URL is set.
+
+import { isProductionLike } from '../common/runtime-env';
 
 export const MAILER = Symbol('MAILER');
 
@@ -22,6 +25,7 @@ export class HttpMailer implements Mailer {
   constructor(
     private readonly url: string,
     private readonly token: string | undefined,
+    private readonly from?: string,
     private readonly timeoutMs = 8_000,
   ) {}
 
@@ -32,7 +36,7 @@ export class HttpMailer implements Mailer {
         'Content-Type': 'application/json',
         ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
       },
-      body: JSON.stringify(mail),
+      body: JSON.stringify({ ...(this.from ? { from: this.from } : {}), ...mail }),
       signal: AbortSignal.timeout(this.timeoutMs),
     });
     if (!res.ok) throw new Error(`mail relay responded ${res.status}`);
@@ -58,13 +62,32 @@ export class UnconfiguredMailer implements Mailer {
   }
 }
 
+// A bare address, or `Name <address>`. Control characters are rejected so the
+// value can never smuggle a header into a relay that builds raw mail.
+const ADDRESS = String.raw`[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\.]+`;
+const SENDER = new RegExp(String.raw`^(?:${ADDRESS}|[^<>@,;"\x00-\x1f\x7f]+ <${ADDRESS}>)$`);
+
+/**
+ * Boot check: in production, a configured provider needs a usable sender, or
+ * every send is rejected while requests still look successful to the user.
+ * Without a provider nothing is sent, so MAIL_FROM is not looked at.
+ */
+export function assertMailFromValid(env: NodeJS.ProcessEnv = process.env): void {
+  if (!env.MAIL_WEBHOOK_URL || !isProductionLike(env)) return;
+  if (!SENDER.test(env.MAIL_FROM?.trim() ?? '')) {
+    throw new Error('MAIL_FROM must be set to `address@domain` or `Name <address@domain>` when MAIL_WEBHOOK_URL is set');
+  }
+}
+
 // Fails safe: logging mail bodies is opt-in, never the default. Only
 // NODE_ENV=development (exactly) or MAIL_LOG_FALLBACK=true selects LogMailer.
 // Everything else, including an unset or misspelled NODE_ENV, gets the
 // subject-only UnconfiguredMailer, so a new staging or preview environment
 // can't leak reset tokens before its relay is wired up.
 export function mailerFromEnv(env: NodeJS.ProcessEnv = process.env): Mailer {
-  if (env.MAIL_WEBHOOK_URL) return new HttpMailer(env.MAIL_WEBHOOK_URL, env.MAIL_WEBHOOK_TOKEN);
+  if (env.MAIL_WEBHOOK_URL) {
+    return new HttpMailer(env.MAIL_WEBHOOK_URL, env.MAIL_WEBHOOK_TOKEN, env.MAIL_FROM?.trim() || undefined);
+  }
   if (env.NODE_ENV === 'production') return new UnconfiguredMailer();
   if (env.NODE_ENV === 'development' || env.MAIL_LOG_FALLBACK === 'true') return new LogMailer();
   return new UnconfiguredMailer();

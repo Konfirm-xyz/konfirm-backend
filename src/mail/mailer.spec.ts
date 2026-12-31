@@ -1,4 +1,5 @@
 import {
+  assertMailFromValid,
   HttpMailer,
   LogMailer,
   mailerFromEnv,
@@ -71,6 +72,91 @@ describe('HttpMailer', () => {
     const [, init] = fetchMock.mock.calls[0];
     expect(init.headers.Authorization).toBe('Bearer secret-token');
     expect(JSON.parse(init.body)).toEqual({ to: 'a@b.co', subject: 's', text: 't' });
+  });
+});
+
+describe('assertMailFromValid', () => {
+  const provider = { MAIL_WEBHOOK_URL: 'https://api.resend.com/emails', NODE_ENV: 'production' };
+
+  it.each(['no-reply@example.com', 'Konfirm <no-reply@mail.example.com>', '  no-reply@example.com  '])(
+    'accepts %p',
+    (from) => {
+      expect(() => assertMailFromValid({ ...provider, MAIL_FROM: from })).not.toThrow();
+    },
+  );
+
+  it.each([undefined, '', '   '])('refuses a configured provider with MAIL_FROM %p', (from) => {
+    expect(() => assertMailFromValid({ ...provider, MAIL_FROM: from })).toThrow(/MAIL_FROM/);
+  });
+
+  it.each([
+    'Konfirm',
+    'no-reply@localhost',
+    'no-reply@example.com.',
+    '<no-reply@example.com>',
+    'Konfirm<no-reply@example.com>',
+    'Konfirm <no-reply@example.com',
+    'Konfirm no-reply@example.com',
+    'a@example.com, b@example.com',
+    'Konfirm <a@example.com> <b@example.com>',
+    'Konfirm\r\nBcc: x@example.com <no-reply@example.com>',
+    '"Konfirm <no-reply@example.com>"',
+  ])('refuses the malformed value %p', (from) => {
+    expect(() => assertMailFromValid({ ...provider, MAIL_FROM: from })).toThrow(/MAIL_FROM/);
+  });
+
+  it.each([undefined, 'staging'])('treats NODE_ENV %p as production', (nodeEnv) => {
+    expect(() => assertMailFromValid({ MAIL_WEBHOOK_URL: provider.MAIL_WEBHOOK_URL, NODE_ENV: nodeEnv })).toThrow(
+      /MAIL_FROM/,
+    );
+  });
+
+  it('does not require MAIL_FROM without a provider, or in development', () => {
+    expect(() => assertMailFromValid({ NODE_ENV: 'production' })).not.toThrow();
+    expect(() => assertMailFromValid({ NODE_ENV: 'production', MAIL_WEBHOOK_TOKEN: 't', MAIL_FROM: 'junk' })).not.toThrow();
+    expect(() => assertMailFromValid({ ...provider, NODE_ENV: 'development' })).not.toThrow();
+  });
+});
+
+describe('mail sent through a configured provider', () => {
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+  const env = {
+    NODE_ENV: 'production',
+    MAIL_WEBHOOK_URL: 'https://api.resend.com/emails',
+    MAIL_WEBHOOK_TOKEN: 'test-key',
+    MAIL_FROM: ' Konfirm <no-reply@example.com> ',
+  };
+  const mail = { to: 'a@b.co', subject: 's', text: 't' };
+
+  it('includes the trimmed MAIL_FROM as `from`', async () => {
+    const fetchMock = jest.fn().mockResolvedValue(new Response('{}', { status: 200 }));
+    global.fetch = fetchMock as unknown as typeof fetch;
+    await mailerFromEnv(env).send(mail);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe(env.MAIL_WEBHOOK_URL);
+    expect(JSON.parse(init.body)).toEqual({ from: 'Konfirm <no-reply@example.com>', ...mail });
+  });
+
+  it('rejects when the provider refuses the sender', async () => {
+    global.fetch = jest.fn().mockResolvedValue(new Response('{}', { status: 403 })) as unknown as typeof fetch;
+    await expect(mailerFromEnv(env).send(mail)).rejects.toThrow('mail relay responded 403');
+  });
+
+  it('makes no request and drops the mail without a provider', async () => {
+    const fetchMock = jest.fn();
+    global.fetch = fetchMock as unknown as typeof fetch;
+    const error = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await mailerFromEnv({ NODE_ENV: 'production', MAIL_FROM: env.MAIL_FROM }).send(mail);
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('Subject "s" was dropped'));
+    } finally {
+      error.mockRestore();
+    }
   });
 });
 

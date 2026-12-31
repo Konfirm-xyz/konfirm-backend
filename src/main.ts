@@ -16,6 +16,7 @@ import { assertPlatformFeeFloorValid } from './common/money-rules';
 import { buildCorsMiddleware } from './common/cors';
 import { isDevOrTest } from './common/runtime-env';
 import { assertDefaultMerchantFeeBpsValid } from './common/merchant-fee-default';
+import { assertMailFromValid } from './mail/mailer';
 
 async function bootstrap() {
   // Refuse to start if the facilitator, deployer, and fee keys overlap.
@@ -28,6 +29,8 @@ async function bootstrap() {
   assertPlatformFeeFloorValid();
   // Refuse to start with a malformed default fee for new merchants.
   assertDefaultMerchantFeeBpsValid();
+  // Refuse to start with a mail provider but no usable sender address.
+  assertMailFromValid();
   initSentry();
   // After initSentry so Sentry's own handlers capture first; these add the
   // log line and the deliberate exit whether or not SENTRY_DSN is set.
