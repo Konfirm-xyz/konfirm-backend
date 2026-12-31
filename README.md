@@ -660,21 +660,3 @@ See `.env.example` for the complete list of environment variables to set on each
 ## License
 
 [MIT](LICENSE)
-
-## Handsoff notes
-
-<!-- handsoff-issue-62 -->
-- #62: README API reference omits the referral and public Bazaar endpoints
-
-<!-- handsoff-issue-436 -->
-- #436: PATCH /auth/me's updateNameSchema doesn't trim, so a whitespace-only business name is accepted
-
-<!-- handsoff-issue-438 -->
-- #438: No endpoint to resend the signup verification email, though AuthService.signup promises one
-<!-- handsoff-issue-429 -->
-- #429: Owner password reset/change doesn't revoke the owner's merchant_members sessions or credentials
-<!-- handsoff-issue-489 -->
-- #489: effective_fee_bps uses Merchant.fee_bps cached at task start — admin fee-rate changes ignored until restart
-
-<!-- handsoff-issue-490 -->
-- #490: watch_all keys tasks by id only — payout-address change keeps polling old address; dead tasks never respawn
