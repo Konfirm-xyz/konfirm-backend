@@ -1424,6 +1424,24 @@ mod db_tests {
         cleanup(&store, &[&oldest, &verified]).await;
     }
 
+    // The verified merchant is preferred even while suspended: attribution
+    // decides whose records show the payment, and the verified account is the
+    // one that controls the address the funds reached.
+    #[tokio::test]
+    #[ignore]
+    async fn unattributed_payment_prefers_verified_even_if_suspended() {
+        let store = test_store().await;
+        let address = random_address();
+        let verified = merchant_at(&store, &address, 60, "suspended").await;
+        let active = merchant_at(&store, &address, 3600, "active").await;
+        mark_verified(&store, &verified).await;
+
+        let owner = store.payment_owner(&address, None).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, verified.id);
+
+        cleanup(&store, &[&verified, &active]).await;
+    }
+
     // A session match still decides attribution, whoever is verified.
     #[tokio::test]
     #[ignore]
