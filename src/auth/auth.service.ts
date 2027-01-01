@@ -1,6 +1,6 @@
 import { BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, Logger, NotFoundException, UnauthorizedException } from '@nestjs/common';
 import { maskEmail } from '../common/mask-email';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 import * as bcrypt from 'bcryptjs';
 import * as jwt from 'jsonwebtoken';
 import { pool } from '../db/pool';
@@ -15,6 +15,27 @@ import { defaultMerchantFeeBps } from '../common/merchant-fee-default';
 const JWT_SECRET = resolveSessionSecret('JWT_SECRET', 'dev-only-insecure-secret-change-me');
 assertDistinctSecrets(JWT_SECRET, resolveSessionSecret('ADMIN_JWT_SECRET', 'dev-only-insecure-admin-secret-change-me', process.env, () => undefined), ['JWT_SECRET', 'ADMIN_JWT_SECRET']);
 const TOKEN_TTL = '30d';
+
+// A purpose-specific key derived from the session secret, for server-side
+// HMACs that are not session tokens. The raw session secret never leaves this
+// module, and each purpose gets an independent key.
+export function deriveServerKey(purpose: string): Buffer {
+  return createHmac('sha256', JWT_SECRET).update(purpose).digest();
+}
+
+export const ADDRESS_VERIFIED_ELSEWHERE = 'this payout address is already verified by another account';
+
+// True when a merchant other than `exceptId` holds a verified claim on `address`.
+export async function addressVerifiedByAnother(address: string, exceptId: string | null): Promise<boolean> {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM merchants
+     WHERE stellar_base_address = $1 AND address_verified_at IS NOT NULL
+       AND ($2::uuid IS NULL OR id <> $2::uuid)
+     LIMIT 1`,
+    [address, exceptId],
+  );
+  return rows.length > 0;
+}
 
 // Reset links are short-lived and single-use. Only a hash is stored.
 const RESET_TTL_MINUTES = 30;
@@ -110,6 +131,9 @@ export class AuthService {
     const existing = await pool.query('SELECT id FROM merchants WHERE email = $1', [email]);
     if (existing.rows.length > 0) {
       throw new ConflictException('an account with this email already exists');
+    }
+    if (await addressVerifiedByAnother(stellarBaseAddress, null)) {
+      throw new ConflictException(ADDRESS_VERIFIED_ELSEWHERE);
     }
 
     // An invalid/mistyped referral code should never block signup — it's a
@@ -650,8 +674,15 @@ export class AuthService {
       throw new UnauthorizedException('current password is incorrect');
     }
 
+    if (await addressVerifiedByAnother(newAddress, merchantId)) {
+      throw new ConflictException(ADDRESS_VERIFIED_ELSEWHERE);
+    }
+
+    // A different address drops the ownership proof; re-saving the same one keeps it.
     const { rows: updated } = await pool.query(
-      `UPDATE merchants SET stellar_base_address = $2, updated_at = NOW()
+      `UPDATE merchants
+       SET address_verified_at = CASE WHEN stellar_base_address IS DISTINCT FROM $2 THEN NULL ELSE address_verified_at END,
+           stellar_base_address = $2, updated_at = NOW()
        WHERE id = $1
        RETURNING id, email, name, stellar_base_address, session_version`,
       [merchantId, newAddress],
@@ -715,6 +746,14 @@ export class AuthService {
     };
     this.logger.log(`password changed for merchant ${merchantId}`);
     return { token: this.issueToken(merchant, updated[0].session_version), merchant };
+  }
+
+  async addressVerified(merchantId: string): Promise<boolean> {
+    const { rows } = await pool.query(
+      'SELECT address_verified_at IS NOT NULL AS verified FROM merchants WHERE id = $1',
+      [merchantId],
+    );
+    return rows[0]?.verified === true;
   }
 
   verifyToken(token: string): MerchantClaims {

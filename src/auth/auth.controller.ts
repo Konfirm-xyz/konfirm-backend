@@ -257,10 +257,12 @@ export class AuthController {
   @UseGuards(AuthGuard)
   @ApiCookieAuth('merchant-session')
   @ApiOperation({ summary: 'Get current merchant', description: 'Returns the authenticated merchant\'s profile from their session claims.' })
-  @ApiResponse({ status: 200, description: 'Current merchant object.' })
+  @ApiResponse({ status: 200, description: 'Current merchant object, including address_verified (payout address ownership proven).' })
   @ApiResponse({ status: 401, description: 'Not authenticated.' })
-  me(@Req() req: AuthedRequest) {
-    return { merchant: req.merchant };
+  async me(@Req() req: AuthedRequest) {
+    // address_verified is read from the database, not the session claims: it
+    // changes after the session is issued.
+    return { merchant: { ...req.merchant, address_verified: await this.auth.addressVerified(req.merchant.id) } };
   }
 
   @Get('me/referrals')

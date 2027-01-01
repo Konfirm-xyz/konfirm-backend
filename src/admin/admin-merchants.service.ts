@@ -105,6 +105,9 @@ export class AdminMerchantsService {
     }
     if (fields.stellar_base_address !== undefined) {
       params.push(fields.stellar_base_address);
+      // A different payout address drops the ownership proof (same rule as
+      // the self-service change). SET expressions read the pre-update row.
+      sets.push(`address_verified_at = CASE WHEN stellar_base_address IS DISTINCT FROM $${params.length} THEN NULL ELSE address_verified_at END`);
       sets.push(`stellar_base_address = $${params.length}`);
     }
 
