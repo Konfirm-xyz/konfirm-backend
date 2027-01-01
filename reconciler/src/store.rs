@@ -131,6 +131,18 @@ impl Store {
                 "payments.net_amount_raw is missing: run the backend migrations (063) before starting the reconciler"
             ));
         }
+        let verified_col: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns
+                             WHERE table_schema = current_schema()
+                               AND table_name = 'merchants' AND column_name = 'address_verified_at')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        if !verified_col {
+            return Err(anyhow::anyhow!(
+                "merchants.address_verified_at is missing: run the backend migrations (065) before starting the reconciler"
+            ));
+        }
         Ok(())
     }
 
@@ -265,10 +277,13 @@ impl Store {
                 return Ok(Some(PaymentOwner { merchant: Merchant { id: merchant_id, fee_bps }, session_matched: true }));
             }
         }
+        // No session matched: the merchant that proved control of the address
+        // (at most one, migration 065) first, then the oldest non-suspended,
+        // then the oldest.
         let fallback: Option<(Uuid, i32)> = sqlx::query_as(
             "SELECT id, fee_bps FROM merchants
              WHERE stellar_base_address = $1
-             ORDER BY (status = 'suspended') ASC, created_at ASC, id ASC
+             ORDER BY (address_verified_at IS NULL) ASC, (status = 'suspended') ASC, created_at ASC, id ASC
              LIMIT 1",
         )
         .bind(address)
@@ -1376,6 +1391,55 @@ mod db_tests {
         assert!(store.payment_owner(&random_address(), None).await.unwrap().is_none(), "no merchant, no owner");
 
         cleanup(&store, &[&suspended, &active]).await;
+    }
+
+    async fn mark_verified(store: &Store, merchant: &Merchant) {
+        sqlx::query("UPDATE merchants SET address_verified_at = NOW() WHERE id = $1")
+            .bind(merchant.id)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+    }
+
+    // An unattributed payment at a shared address goes to the merchant that
+    // proved control of the address, even when it is the newest account.
+    #[tokio::test]
+    #[ignore]
+    async fn unattributed_payment_prefers_the_verified_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let oldest = merchant_at(&store, &address, 3600, "active").await;
+        let verified = merchant_at(&store, &address, 60, "active").await;
+        mark_verified(&store, &verified).await;
+
+        let owner = store.payment_owner(&address, None).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, verified.id);
+        assert!(!owner.session_matched);
+
+        // An unmatched memo takes the same fallback.
+        let owner = store.payment_owner(&address, Some(9_006)).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, verified.id);
+        assert!(!owner.session_matched);
+
+        cleanup(&store, &[&oldest, &verified]).await;
+    }
+
+    // A session match still decides attribution, whoever is verified.
+    #[tokio::test]
+    #[ignore]
+    async fn session_match_wins_over_the_verified_merchant() {
+        let store = test_store().await;
+        let address = random_address();
+        let verified = merchant_at(&store, &address, 3600, "active").await;
+        let other = merchant_at(&store, &address, 60, "active").await;
+        mark_verified(&store, &verified).await;
+        session_for(&store, &other, 9_007).await;
+
+        let owner = store.payment_owner(&address, Some(9_007)).await.unwrap().unwrap();
+        assert_eq!(owner.merchant.id, other.id);
+        assert!(owner.session_matched);
+
+        cleanup(&store, &[&verified, &other]).await;
     }
 
     // Legacy data: the same id reserved by two merchants at one address (the
